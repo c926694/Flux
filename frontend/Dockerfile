@@ -1,7 +1,8 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci
+RUN --mount=type=cache,id=flux-frontend-npm,target=/root/.npm npm ci \
+    --no-audit --no-fund --fetch-retries=4 --fetch-timeout=240000
 COPY . .
 RUN npm run build
 

@@ -158,7 +158,7 @@ export interface ExternalMemoryItem {
   factText: string;
   status: "active" | "superseded" | "deleted";
   supersededById: string | null;
-  score?: number;
+  score?: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -191,6 +191,7 @@ export interface CronJobDTO {
   prompt: string | null;
   scriptPath: string | null;
   contextFromJobId: string | null;
+  skillName: string | null;
   enabled: boolean;
   maxRepeats: number | null;
   runCount: number;
@@ -261,6 +262,7 @@ export interface EvalCaseResult {
     name: string;
     passed: boolean;
     message: string;
+    seq?: number;
   }>;
   metrics?: Record<string, number | string | boolean>;
 }

@@ -305,6 +305,7 @@ export const api = {
     scheduleExpr: string;
     mode: "agent" | "script";
     prompt?: string | null;
+    skillName?: string | null;
     scriptPath?: string | null;
     contextFromJobId?: string | null;
     enabled?: boolean;
@@ -334,7 +335,7 @@ export const api = {
   listCronRuns: (id: string) =>
     requestJson<{ runs: CronRunDTO[] }>(`/api/cron/jobs/${encodeURIComponent(id)}/runs`),
 
-  validateCronPrompt: (body: { prompt: string; strict?: boolean }) =>
+  validateCronPrompt: (body: { prompt: string; strict?: boolean; skillName?: string }) =>
     requestJson<PromptScanResult>("/api/cron/validate-prompt", {
       method: "POST",
       body: JSON.stringify(body),
@@ -356,6 +357,7 @@ export const api = {
     datasetName: string;
     enableLlmJudge?: boolean;
     sessionId?: string;
+    toolExpectations?: { requiredTools: string[]; forbiddenTools: string[] };
   }) =>
     requestJson<EvalRunDTO>("/api/eval/runs", {
       method: "POST",

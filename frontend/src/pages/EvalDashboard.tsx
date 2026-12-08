@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -9,6 +9,22 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
+import type { EvalRunDTO } from "../api/types";
+
+const trendMetrics = [
+  { key: "passRate", label: "通过率", percent: true },
+  { key: "toolAccuracy", label: "工具选择准确率", percent: true },
+  { key: "avgSteps", label: "平均步数", percent: false },
+  { key: "cacheHitRate", label: "缓存命中率", percent: true },
+  { key: "totalTokens", label: "Token 消耗", percent: false },
+] as const satisfies ReadonlyArray<{ key: keyof EvalRunDTO["summary"]; label: string; percent: boolean }>;
+type TrendMetric = (typeof trendMetrics)[number];
+
+function formatMetric(value: number | undefined, metric: TrendMetric) {
+  if (value === undefined) return "—";
+  if (metric.percent) return `${(value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}%`;
+  return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
 
 export function EvalDashboard() {
   const queryClient = useQueryClient();
@@ -16,8 +32,13 @@ export function EvalDashboard() {
   const [selectedDataset, setSelectedDataset] = useState("builtin-invariants");
   const [targetSessionId, setTargetSessionId] = useState("");
   const [enableLlmJudge, setEnableLlmJudge] = useState(false);
+  const [requiredTools, setRequiredTools] = useState("");
+  const [forbiddenTools, setForbiddenTools] = useState("");
+  const [trendKey, setTrendKey] = useState<TrendMetric["key"]>("passRate");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
+  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
+  const tracePanel = useRef<HTMLElement>(null);
 
   const datasetsQuery = useQuery({
     queryKey: ["eval-datasets"],
@@ -62,6 +83,25 @@ export function EvalDashboard() {
 
   const runs = runsQuery.data?.runs ?? [];
   const activeRun = runDetailQuery.data ?? runs[0] ?? null;
+  const trendMetric = trendMetrics.find(({ key }) => key === trendKey) ?? trendMetrics[0];
+  const trend = runs.slice(0, 12).reverse().flatMap((run) => {
+    const value = run.summary[trendMetric.key];
+    return value === undefined ? [] : [{ run, value }];
+  });
+  const trendMax = trendMetric.percent ? 1 : Math.max(1, ...trend.map(({ value }) => value));
+  const events = traceDetailQuery.data?.events ?? [];
+  const frameIndex = Math.max(0, events.findIndex((event) => event.seq === selectedSeq));
+  const frame = events[frameIndex];
+  const requestSeq = frame?.payload.requestSeq;
+  const requestMessages = frame?.payload.messages ?? (typeof requestSeq === "number"
+    ? events.find(({ seq }) => seq === requestSeq)?.payload.messages : undefined);
+  const checkTools = selectedDataset === "builtin-invariants";
+
+  function openTrace(turnId: string | null, seq: number | null = null) {
+    setSelectedTurnId(turnId);
+    setSelectedSeq(seq);
+    if (turnId) tracePanel.current?.scrollIntoView({ block: "start" });
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0b0d12]">
@@ -87,22 +127,12 @@ export function EvalDashboard() {
                   onChange={(e) => setSelectedDataset(e.target.value)}
                   className="w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200"
                 >
-                  {(
-                    datasetsQuery.data?.datasets ?? [
-                      {
-                        name: "builtin-invariants",
-                        description: "内置确定性不变量检查",
-                        caseCount: 4,
-                        type: "trace_invariants",
-                      },
-                      {
-                        name: "compaction-fidelity",
-                        description: "上下文压缩保真度基准",
-                        caseCount: 2,
-                        type: "compaction_fidelity",
-                      },
-                    ]
-                  ).map((ds) => (
+                  {!datasetsQuery.data && (
+                    <option value="builtin-invariants">
+                      {datasetsQuery.isError ? "数据集加载失败" : "正在加载数据集"}
+                    </option>
+                  )}
+                  {(datasetsQuery.data?.datasets ?? []).map((ds) => (
                     <option key={ds.name} value={ds.name}>
                       {ds.name} ({ds.caseCount} cases)
                     </option>
@@ -112,10 +142,11 @@ export function EvalDashboard() {
 
               <div>
                 <label className="mb-1 block text-zinc-400">
-                  关联真实会话 Trace（可选）
+                  关联会话（可选）
                 </label>
                 <select
                   value={targetSessionId}
+                  disabled={selectedDataset === "live-agent"}
                   onChange={(e) => setTargetSessionId(e.target.value)}
                   className="w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 text-zinc-200"
                 >
@@ -132,7 +163,8 @@ export function EvalDashboard() {
                 <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 text-zinc-300">
                   <input
                     type="checkbox"
-                    checked={enableLlmJudge}
+                    checked={!checkTools && enableLlmJudge}
+                    disabled={checkTools}
                     onChange={(e) => setEnableLlmJudge(e.target.checked)}
                     className="rounded border-zinc-600"
                   />
@@ -143,21 +175,44 @@ export function EvalDashboard() {
               <div className="flex items-end justify-end">
                 <button
                   type="button"
-                  disabled={triggerEvalMutation.isPending}
+                  disabled={triggerEvalMutation.isPending || !datasetsQuery.data}
                   onClick={() =>
                     triggerEvalMutation.mutate({
                       datasetName: selectedDataset,
-                      enableLlmJudge,
-                      sessionId: targetSessionId || undefined,
+                      enableLlmJudge: !checkTools && enableLlmJudge,
+                      sessionId: selectedDataset === "live-agent" ? undefined : targetSessionId || undefined,
+                      toolExpectations: checkTools && (requiredTools.trim() || forbiddenTools.trim()) ? {
+                        requiredTools: requiredTools.split(/[\s,，]+/u).filter(Boolean),
+                        forbiddenTools: forbiddenTools.split(/[\s,，]+/u).filter(Boolean),
+                      } : undefined,
                     })
                   }
                   className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50 md:w-auto"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  {triggerEvalMutation.isPending ? "评测执行中..." : "运行离线评测"}
+                  {triggerEvalMutation.isPending ? "评测执行中..." : "运行评测"}
                 </button>
               </div>
             </div>
+            {checkTools && (
+              <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                <label className="grid gap-1 text-zinc-400">
+                  必用工具
+                  <input value={requiredTools} onChange={(event) => setRequiredTools(event.target.value)}
+                    placeholder="read_file, list_dir"
+                    className="rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200" />
+                </label>
+                <label className="grid gap-1 text-zinc-400">
+                  禁用工具
+                  <input value={forbiddenTools} onChange={(event) => setForbiddenTools(event.target.value)}
+                    placeholder="write_file, delete_file"
+                    className="rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200" />
+                </label>
+              </div>
+            )}
+            {triggerEvalMutation.isError && (
+              <p role="alert" className="mt-3 text-xs text-rose-300">{triggerEvalMutation.error.message}</p>
+            )}
           </div>
 
           {/* 历史批次对比表 */}
@@ -179,7 +234,7 @@ export function EvalDashboard() {
                       <th className="px-3 py-2">数据集</th>
                       <th className="px-3 py-2">通过率</th>
                       <th className="px-3 py-2">平均分</th>
-                      <th className="px-3 py-2">缓存命中率</th>
+                      {trendMetrics.slice(1).map(({ key, label }) => <th key={key} className="px-3 py-2">{label}</th>)}
                       <th className="px-3 py-2">压缩保真度</th>
                       <th className="px-3 py-2">执行时间</th>
                     </tr>
@@ -217,11 +272,11 @@ export function EvalDashboard() {
                           <td className="px-3 py-2 font-mono text-zinc-200">
                             {(run.summary.avgScore * 100).toFixed(1)}
                           </td>
-                          <td className="px-3 py-2 font-mono text-zinc-300">
-                            {run.summary.cacheHitRate !== undefined
-                              ? `${Math.round(run.summary.cacheHitRate * 100)}%`
-                              : "-"}
-                          </td>
+                          {trendMetrics.slice(1).map((metric) => (
+                            <td key={metric.key} className="px-3 py-2 font-mono text-zinc-300">
+                              {formatMetric(run.summary[metric.key], metric)}
+                            </td>
+                          ))}
                           <td className="px-3 py-2 font-mono text-zinc-300">
                             {run.summary.compactionFidelity !== undefined
                               ? `${Math.round(run.summary.compactionFidelity * 100)}%`
@@ -238,6 +293,38 @@ export function EvalDashboard() {
               </div>
             )}
           </div>
+
+          {runs.length > 0 && (
+            <section aria-label="评测批次趋势" className="rounded-xl border border-[#22293b] bg-[#111520] p-4">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <h2 className="text-xs font-semibold text-zinc-200">最近 12 批次趋势</h2>
+                <select aria-label="趋势指标" value={trendKey}
+                  onChange={({ target }) => {
+                    const metric = trendMetrics.find(({ key }) => key === target.value);
+                    if (metric) setTrendKey(metric.key);
+                  }}
+                  className="rounded border border-[#262f42] bg-[#0c1018] px-2 py-1 text-xs text-zinc-200">
+                  {trendMetrics.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </div>
+              {trend.length ? (
+                <ol className="space-y-2">
+                  {trend.map(({ run, value }) => (
+                    <li key={run.id}>
+                      <button type="button" onClick={() => setSelectedRunId(run.id)} aria-pressed={activeRun?.id === run.id}
+                        className="grid w-full grid-cols-[8rem_minmax(0,1fr)_5rem] items-center gap-3 rounded px-2 py-1 text-left text-xs text-zinc-300 hover:bg-[#172033] aria-pressed:bg-[#172033]">
+                        <span className="truncate" title={run.datasetName}>{run.datasetName}</span>
+                        <span aria-hidden="true" className="h-2 rounded bg-[#22293b]">
+                          <span className="block h-full rounded bg-sky-500" style={{ width: `${Math.min(100, value / trendMax * 100)}%` }} />
+                        </span>
+                        <span className="text-right font-mono">{formatMetric(value, trendMetric)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              ) : <p className="text-xs text-zinc-400">这些批次没有记录此指标。</p>}
+            </section>
+          )}
 
           {/* 逐用例检查证据 + Trace 逐帧回放 */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -275,15 +362,26 @@ export function EvalDashboard() {
                           {item.turnId && (
                             <button
                               type="button"
-                              onClick={() => setSelectedTurnId(item.turnId!)}
+                              onClick={() => openTrace(item.turnId ?? null, item.failedEventSeq ?? null)}
                               className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-300 hover:bg-sky-500/20"
                             >
-                              回放 Trace
+                              {item.failedEventSeq == null ? "回放 Trace" : `定位事件 #${item.failedEventSeq}`}
                             </button>
                           )}
                         </div>
                       </div>
 
+                      {typeof item.metrics?.beforeTokens === "number" && typeof item.metrics.afterTokens === "number" && (
+                        <p className="mt-2 font-mono text-[11px] text-zinc-400">
+                          原历史 {item.metrics.beforeTokens} Token → {(item.metrics.applied ?? item.metrics.triggered) === false ? "保留原文" : "检查点"} {item.metrics.afterTokens} Token
+                          {typeof item.metrics.threshold === "number" && typeof item.metrics.window === "number" &&
+                            `，触发线 ${item.metrics.threshold} / ${item.metrics.window} Token`}
+                          {typeof item.metrics.tokenReductionRatio === "number" &&
+                            `，Token 降幅 ${(item.metrics.tokenReductionRatio * 100).toFixed(1)}%`}
+                          {item.metrics.applied === true &&
+                            `，保留头部 ${item.metrics.headMessages} 条、尾部 ${item.metrics.tailMessages} 条，摘要覆盖 ${item.metrics.compactedMessages} 条`}
+                        </p>
+                      )}
                       <ul className="mt-2 space-y-1 text-[11px]">
                         {item.checks.map((chk, idx) => (
                           <li key={idx} className="flex items-start gap-1.5">
@@ -296,6 +394,10 @@ export function EvalDashboard() {
                             </span>
                             <span className="font-mono text-zinc-400">{chk.name}:</span>
                             <span className="text-zinc-300">{chk.message}</span>
+                            {!chk.passed && chk.seq !== undefined && item.turnId && (
+                              <button type="button" onClick={() => openTrace(item.turnId ?? null, chk.seq ?? null)}
+                                className="text-sky-300 hover:underline">查看事件 #{chk.seq}</button>
+                            )}
                           </li>
                         ))}
                       </ul>
@@ -306,7 +408,7 @@ export function EvalDashboard() {
             </div>
 
             {/* Trace 逐帧回放器 */}
-            <div className="rounded-xl border border-[#22293b] bg-[#111520] p-4">
+            <section ref={tracePanel} aria-label="Trace 逐帧回放器" className="rounded-xl border border-[#22293b] bg-[#111520] p-4">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
                   <Layers className="h-3.5 w-3.5 text-indigo-400" />
@@ -315,7 +417,8 @@ export function EvalDashboard() {
                 {sessionTracesQuery.data && sessionTracesQuery.data.turns.length > 0 && (
                   <select
                     value={selectedTurnId ?? ""}
-                    onChange={(e) => setSelectedTurnId(e.target.value || null)}
+                    aria-label="选择会话内轮次"
+                    onChange={(e) => openTrace(e.target.value || null)}
                     className="max-w-[200px] rounded border border-[#262f42] bg-[#0c1018] px-2 py-1 font-mono text-[11px] text-zinc-200"
                   >
                     <option value="">选择会话内 Turn 回放</option>
@@ -335,29 +438,47 @@ export function EvalDashboard() {
                 </div>
               ) : traceDetailQuery.isLoading ? (
                 <div className="py-10 text-center text-xs text-zinc-400">加载轨迹中...</div>
+              ) : traceDetailQuery.isError ? (
+                <div role="alert" className="py-10 text-center text-xs text-rose-300">{traceDetailQuery.error.message}</div>
+              ) : !frame ? (
+                <div className="py-10 text-center text-xs text-zinc-400">该轮次暂无事件。</div>
               ) : (
-                <div className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
-                  {(traceDetailQuery.data?.events ?? []).map((ev) => (
-                    <div
-                      key={ev.id}
-                      className="rounded-lg border border-[#1f2637] bg-[#0a0d14] p-2.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-sky-300">
-                          #{ev.seq} · {ev.kind}
-                        </span>
-                        <span className="text-zinc-500">
-                          {new Date(ev.createdAt).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-zinc-300">
-                        {JSON.stringify(ev.payload, null, 2)}
-                      </pre>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button type="button" disabled={frameIndex === 0}
+                      onClick={() => setSelectedSeq(events[frameIndex - 1]?.seq ?? null)}
+                      className="rounded border border-[#262f42] px-2 py-1.5 text-zinc-200 disabled:opacity-40">
+                      上一条
+                    </button>
+                    <select aria-label="选择轨迹事件" value={frame.seq}
+                      onChange={(event) => setSelectedSeq(Number(event.target.value))}
+                      className="max-w-full rounded border border-[#262f42] bg-[#0c1018] px-2 py-1.5 font-mono text-zinc-200">
+                      {events.map((event) => <option key={event.id} value={event.seq}>#{event.seq} · {event.kind}</option>)}
+                    </select>
+                    <button type="button" disabled={frameIndex >= events.length - 1}
+                      onClick={() => setSelectedSeq(events[frameIndex + 1]?.seq ?? null)}
+                      className="rounded border border-[#262f42] px-2 py-1.5 text-zinc-200 disabled:opacity-40">
+                      下一条
+                    </button>
+                    <a href={`/api/traces/${encodeURIComponent(selectedTurnId)}?format=jsonl`}
+                      download={`${selectedTurnId}.jsonl`} className="text-sky-300 hover:underline">导出轮次 JSONL</a>
+                    {traceDetailQuery.data?.sessionId && (
+                      <a href={`/api/sessions/${encodeURIComponent(traceDetailQuery.data.sessionId)}/traces?format=jsonl`}
+                        download={`${traceDetailQuery.data.sessionId}.jsonl`} className="text-sky-300 hover:underline">导出会话 JSONL</a>
+                    )}
+                  </div>
+                  <div aria-live="polite" className="rounded-lg border border-[#1f2637] bg-[#0a0d14] p-2.5 text-xs">
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-sky-300">#{frame.seq} · {frame.kind}</span>
+                      <span className="text-zinc-500">{new Date(frame.createdAt).toLocaleTimeString()}</span>
                     </div>
-                  ))}
+                    <pre className="mt-1.5 max-h-80 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-zinc-300">
+                      {JSON.stringify(requestMessages === undefined ? frame.payload : { ...frame.payload, messages: requestMessages }, null, 2)}
+                    </pre>
+                  </div>
                 </div>
               )}
-            </div>
+            </section>
           </div>
         </div>
       </div>

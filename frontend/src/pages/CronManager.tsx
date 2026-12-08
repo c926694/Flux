@@ -5,6 +5,7 @@ import {
   Clock,
   ExternalLink,
   Pause,
+  Pencil,
   Play,
   Plus,
   ShieldAlert,
@@ -14,20 +15,23 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
-import type { PromptScanResult } from "../api/types";
+import type { CronJobDTO, PromptScanResult } from "../api/types";
 
 export function CronManager() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [scheduleType, setScheduleType] = useState<"cron" | "interval" | "once">("cron");
   const [scheduleExpr, setScheduleExpr] = useState("0 9 * * *");
   const [mode, setMode] = useState<"agent" | "script">("agent");
   const [prompt, setPrompt] = useState("");
+  const [skillName, setSkillName] = useState("");
   const [scriptPath, setScriptPath] = useState("");
   const [maxRepeats, setMaxRepeats] = useState("");
+  const [contextFromJobId, setContextFromJobId] = useState("");
   const [scanResult, setScanResult] = useState<PromptScanResult | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -44,16 +48,14 @@ export function CronManager() {
     refetchInterval: 6000,
   });
 
-  const createMutation = useMutation({
-    mutationFn: api.createCronJob,
-    onSuccess: (created) => {
-      setName("");
-      setPrompt("");
-      setScriptPath("");
-      setMaxRepeats("");
-      setScanResult(null);
-      setFormError(null);
-      setSelectedJobId(created.id);
+  const skillsQuery = useQuery({ queryKey: ["skills"], queryFn: api.listSkills, enabled: mode === "agent" });
+
+  const saveMutation = useMutation({
+    mutationFn: ({ id, body }: { id: string | null; body: Parameters<typeof api.createCronJob>[0] }) =>
+      id ? api.updateCronJob(id, body) : api.createCronJob(body),
+    onSuccess: (saved) => {
+      resetForm();
+      setSelectedJobId(saved.id);
       void queryClient.invalidateQueries({ queryKey: ["cron-jobs"] });
     },
     onError: (err: Error) => setFormError(err.message),
@@ -71,6 +73,7 @@ export function CronManager() {
     mutationFn: api.deleteCronJob,
     onSuccess: (_, id) => {
       if (selectedJobId === id) setSelectedJobId(null);
+      if (editingJobId === id) resetForm();
       void queryClient.invalidateQueries({ queryKey: ["cron-jobs"] });
     },
   });
@@ -86,22 +89,58 @@ export function CronManager() {
 
   const handleScanPrompt = async () => {
     if (!prompt.trim()) return;
-    const res = await api.validateCronPrompt({ prompt, strict: true });
-    setScanResult(res);
+    setFormError(null);
+    try {
+      setScanResult(await api.validateCronPrompt({ prompt, strict: true, skillName: skillName || undefined }));
+    } catch (error) {
+      setFormError((error as Error).message);
+    }
   };
 
-  const handleCreate = () => {
+  function resetForm() {
+    setEditingJobId(null);
+    setName("");
+    setScheduleType("cron");
+    setScheduleExpr("0 9 * * *");
+    setMode("agent");
+    setPrompt("");
+    setSkillName("");
+    setScriptPath("");
+    setMaxRepeats("");
+    setContextFromJobId("");
+    setScanResult(null);
     setFormError(null);
-    createMutation.mutate({
+  }
+
+  function startEditing(job: CronJobDTO) {
+    setEditingJobId(job.id);
+    setSelectedJobId(job.id);
+    setName(job.name);
+    setScheduleType(job.scheduleType);
+    setScheduleExpr(job.scheduleExpr);
+    setMode(job.mode);
+    setPrompt(job.prompt ?? "");
+    setSkillName(job.skillName ?? "");
+    setScriptPath(job.scriptPath ?? "");
+    setMaxRepeats(job.maxRepeats === null ? "" : String(job.maxRepeats));
+    setContextFromJobId(job.contextFromJobId ?? "");
+    setScanResult(null);
+    setFormError(null);
+  }
+
+  const handleSave = () => {
+    setFormError(null);
+    saveMutation.mutate({ id: editingJobId, body: {
       name: name.trim(),
       scheduleType,
       scheduleExpr: scheduleExpr.trim(),
       mode,
       prompt: mode === "agent" ? prompt.trim() : null,
+      skillName: mode === "agent" ? skillName || null : null,
       scriptPath: mode === "script" ? scriptPath.trim() : null,
-      enabled: true,
+      contextFromJobId: mode === "agent" ? contextFromJobId || null : null,
       maxRepeats: maxRepeats.trim() ? Number(maxRepeats) : null,
-    });
+    } });
   };
 
   const jobs = jobsQuery.data?.jobs ?? [];
@@ -124,7 +163,7 @@ export function CronManager() {
           {/* 创建表单 */}
           <div className="rounded-xl border border-[#22293b] bg-[#111520] p-5">
             <div className="mb-4 text-xs font-semibold text-zinc-200">
-              新建定时任务
+              {editingJobId ? "编辑定时任务" : "新建定时任务"}
             </div>
 
             <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-4">
@@ -132,6 +171,7 @@ export function CronManager() {
                 <label className="mb-1 block text-zinc-400">任务名称</label>
                 <input
                   type="text"
+                  aria-label="任务名称"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="例如：每日工作区健康检查"
@@ -153,7 +193,7 @@ export function CronManager() {
                   }}
                   className="w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200"
                 >
-                  <option value="cron">cron（标准表达式）</option>
+                    <option value="cron">cron（UTC）</option>
                   <option value="interval">interval（例如 15m / 2h）</option>
                   <option value="once">once（ISO 时间戳）</option>
                 </select>
@@ -163,6 +203,7 @@ export function CronManager() {
                 <label className="mb-1 block text-zinc-400">时间表达式</label>
                 <input
                   type="text"
+                  aria-label="时间表达式"
                   value={scheduleExpr}
                   onChange={(e) => setScheduleExpr(e.target.value)}
                   className="w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200 focus:border-sky-500/50 focus:outline-none"
@@ -178,7 +219,7 @@ export function CronManager() {
                     className="flex-1 rounded-lg border border-[#262f42] bg-[#0c1018] px-2.5 py-2 font-mono text-zinc-200"
                   >
                     <option value="agent">agent</option>
-                    <option value="script">script</option>
+                    <option value="script">工作区操作</option>
                   </select>
                   <input
                     type="number"
@@ -208,6 +249,7 @@ export function CronManager() {
                     </button>
                   </div>
                   <textarea
+                    aria-label="任务提示词"
                     rows={3}
                     value={prompt}
                     onChange={(e) => {
@@ -221,18 +263,47 @@ export function CronManager() {
               ) : (
                 <div>
                   <label className="mb-1 block text-zinc-400">
-                    受控脚本路径（零模型消耗，在工作区内直接执行）
+                    工作区 JSON 操作文件路径或已登记的 Shell 文件名
                   </label>
                   <input
                     type="text"
                     value={scriptPath}
                     onChange={(e) => setScriptPath(e.target.value)}
-                    placeholder="例如：scripts/daily-check.sh"
+                    placeholder="例如：checks/count-lines.json 或 daily-report.sh"
                     className="w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 font-mono text-zinc-200"
                   />
                 </div>
               )}
             </div>
+
+            {mode === "agent" && (
+              <label className="mt-3 block text-xs text-zinc-400">
+                任务技能（可选）
+                <select value={skillName} onChange={(event) => { setSkillName(event.target.value); setScanResult(null); }}
+                  className="mt-1 block w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 text-zinc-200">
+                  <option value="">无</option>
+                  {skillName && !skillsQuery.data?.skills.some(({ name }) => name === skillName) &&
+                    <option value={skillName}>{skillName}</option>}
+                  {skillsQuery.data?.skills.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              </label>
+            )}
+
+            {mode === "agent" && jobs.some((job) => job.id !== editingJobId) && (
+              <label className="mt-3 block text-xs text-zinc-400">
+                前序任务
+                <select
+                  value={contextFromJobId}
+                  onChange={(event) => setContextFromJobId(event.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-[#262f42] bg-[#0c1018] px-3 py-2 text-zinc-200"
+                >
+                  <option value="">无</option>
+                  {jobs.filter((job) => job.id !== editingJobId).map((job) => (
+                    <option key={job.id} value={job.id}>{job.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             {scanResult && (
               <div
@@ -246,7 +317,7 @@ export function CronManager() {
                 {scanResult.safe ? (
                   <div className="flex items-center gap-1.5">
                     <ShieldCheck className="h-4 w-4" />
-                    严格模式提示词安全扫描通过，未发现注入或凭据外传特征。
+                    {skillName ? "任务提示词与所选技能通过扫描。" : "任务提示词通过严格扫描。"}
                   </div>
                 ) : (
                   <div>
@@ -272,20 +343,26 @@ export function CronManager() {
               </div>
             )}
 
-            <div className="mt-4 flex justify-end">
+            <div className="mt-4 flex justify-end gap-2">
+              {editingJobId && (
+                <button type="button" onClick={resetForm} disabled={saveMutation.isPending}
+                  className="rounded-lg border border-[#262f42] px-4 py-2 text-xs text-zinc-300 hover:bg-[#1a2234]">
+                  取消编辑
+                </button>
+              )}
               <button
                 type="button"
                 disabled={
                   !name.trim() ||
                   !scheduleExpr.trim() ||
                   (mode === "agent" ? !prompt.trim() : !scriptPath.trim()) ||
-                  createMutation.isPending
+                  saveMutation.isPending
                 }
-                onClick={handleCreate}
+                onClick={handleSave}
                 className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >
-                <Plus className="h-3.5 w-3.5" />
-                创建定时任务
+                {editingJobId ? <Pencil className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                {editingJobId ? "保存定时任务" : "创建定时任务"}
               </button>
             </div>
           </div>
@@ -351,6 +428,11 @@ export function CronManager() {
                           className="flex shrink-0 items-center gap-1"
                           onClick={(e) => e.stopPropagation()}
                         >
+                          <button type="button" aria-label={`编辑 ${job.name}`}
+                            title="编辑任务" disabled={saveMutation.isPending} onClick={() => startEditing(job)}
+                            className="rounded-md border border-[#262f42] p-1.5 text-zinc-300 hover:bg-[#1a2234]">
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
                           <button
                             type="button"
                             title="立即触发"

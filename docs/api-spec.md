@@ -54,7 +54,7 @@
 ```json
 {
   "title": "可选标题",
-  "workspacePath": "可选绝对或相对路径，默认使用服务配置 DEFAULT_WORKSPACE_PATH",
+  "workspacePath": "可选绝对或相对路径，须位于 WORKSPACE_ACCESS_ROOT 内，默认使用 DEFAULT_WORKSPACE_PATH",
   "permissionMode": "tiered",
   "source": "web"
 }
@@ -173,6 +173,10 @@ interface MessageDTO {
   12. `turn_done`：`{ "turnId": string, "assistantMessageId": string | null, "exitReason": "completed" | "budget_exhausted" | "cancelled" | "failed", "iterationsUsed": number, "graceCallUsed": boolean }`
   13. `turn_error`：`{ "turnId": string, "code": string, "message": string }`
 
+模型拒绝过长的请求时，服务尝试紧急压缩。压缩后的请求 Token 估算值减少时重试一次，重试沿用原迭代编号。无法缩短请求或重试后仍然超限时，`turn_error.code` 为 `CONTEXT_LIMIT_EXCEEDED`。
+
+`turn_done` 发出后即可发起下一轮。生成会话标题时，同一 SSE 连接可在 `turn_done` 之后收到 `title_updated`。若客户端已离开，生成的标题仍可通过会话接口读取。
+
 ### `POST /api/sessions/:id/abort`
 立即触发当前活跃 Turn 的 `AbortController.abort()` 中断模型流式输出与在途工具执行。
 - 响应（200）：`{ "aborted": boolean, "turnId": string | null }`
@@ -198,6 +202,7 @@ interface MessageDTO {
 ```
 当 `enableFullAccess: true` 且 `decision === "approved"` 时，同时把对应会话更新为 `permissionMode: "full_access"`。
 - 响应（200）：`{ "approval": ToolApprovalDTO, "permissionMode": "tiered" | "full_access" }`
+- 审批等待超时或所属对话连接断开后，决议接口返回 HTTP 408 和 `APPROVAL_EXPIRED`。已决议的审批返回 HTTP 409 和 `CONFLICT`。
 
 ```ts
 interface ToolApprovalDTO {
@@ -376,6 +381,7 @@ interface ToolApprovalDTO {
 
 ### `POST /api/cron/jobs`
 创建定时任务（入口先执行双级提示词安全扫描与时间表达式校验）。
+cron 表达式按 UTC 计算。`script` 模式的 `scriptPath` 可以是默认工作区内的 JSON 操作文件，也可以是 `CRON_SCRIPT_DIR` 中登记的 `.sh` 文件名。Shell 脚本在隔离的 Docker 容器中运行。
 - 请求体：
 ```json
 {
@@ -384,6 +390,7 @@ interface ToolApprovalDTO {
   "scheduleExpr": "0 9 * * *",
   "mode": "agent",
   "prompt": "检查默认工作区并汇报未完成待办",
+  "skillName": null,
   "scriptPath": null,
   "contextFromJobId": null,
   "enabled": true,
@@ -391,6 +398,8 @@ interface ToolApprovalDTO {
 }
 ```
 - 响应（201）：返回 `CronJobDTO`。
+
+`skillName` 为可选技能名称，仅用于 `agent` 模式。保存及运行任务时读取技能当前正文。原始任务提示词走严格扫描，加入技能正文及前序任务输出后再扫描指令覆盖与凭据披露。
 
 ### `PATCH /api/cron/jobs/:id`
 修改任务配置或切换 `enabled` 启停状态。
@@ -407,7 +416,7 @@ interface ToolApprovalDTO {
 
 ### `POST /api/cron/validate-prompt`
 供前端表单实时预览提示词双级安全扫描结果。
-- 请求体：`{ "prompt": string, "strict"?: boolean }`
+- 请求体：`{ "prompt": string, "strict"?: boolean, "skillName"?: string }`
 - 响应（200）：`{ "safe": boolean, "findings": Array<{ "rule": string, "message": string, "snippet": string }> }`
 
 ---
@@ -416,10 +425,14 @@ interface ToolApprovalDTO {
 
 ### `GET /api/traces/:turnId`
 获取单轮对话完整 Trace 事件流（按 `seq` 升序）。
+- 可选 `format=jsonl`，以 `application/x-ndjson` 导出事件，每行一条。
 - 响应（200）：`{ "turnId": string, "sessionId": string | null, "events": TraceEventDTO[] }`
+
+新录制的 `model_request` 事件使用 `payload.messages` 保存脱敏后的请求消息。重试与备用模型沿用同一请求时，`payload.requestSeq` 指向本轮首个保存该消息快照的事件。
 
 ### `GET /api/sessions/:id/traces`
 按轮次列出某会话下全部 Trace 摘要，方便评测与调试页面直接跳转。
+- 可选 `format=jsonl`，导出该会话的完整 Trace 事件。
 - 响应（200）：`{ "turns": Array<{ "turnId": string, "eventCount": number, "exitReason": string | null, "inputTokens": number, "outputTokens": number, "cachedTokens": number, "createdAt": string }> }`
 
 ### `GET /api/eval/datasets`
@@ -432,10 +445,16 @@ interface ToolApprovalDTO {
 {
   "datasetName": "builtin-invariants",
   "enableLlmJudge": false,
-  "sessionId": "可选：对指定真实会话的 Trace 跑不变量检查"
+  "sessionId": "可选：对指定真实会话的 Trace 跑不变量检查",
+  "toolExpectations": {
+    "requiredTools": ["read_file"],
+    "forbiddenTools": ["write_file"]
+  }
 }
 ```
 - 响应（201）：返回完整 `EvalRunDTO`。
+
+`toolExpectations` 为可选字段，仅用于 `builtin-invariants`。要求应用于本批次的每个轮次，按模型发出的工具调用评分。缺少必用工具时定位到轮次结束事件，出现禁用工具时定位到对应工具事件。批次保存所用的工具要求。
 
 ### `GET /api/eval/runs`
 列出历史评测批次（按 `createdAt` 倒序）。
@@ -443,3 +462,7 @@ interface ToolApprovalDTO {
 
 ### `GET /api/eval/runs/:id`
 读取单个评测批次的详细逐用例结果与统计指标。
+
+压缩保真度用例的 `metrics.triggered` 表示达到触发线，`metrics.applied` 表示实际采用检查点。Token 统计包含头尾保留消息和带边界标记的检查点。`metrics.tokenReductionRatio` 为 `(beforeTokens - afterTokens) / beforeTokens`，保留原文时为 `0`。采用检查点时，`headMessages`、`tailMessages` 与 `compactedMessages` 分别记录头部、尾部及摘要覆盖的消息数。
+
+启用模型裁判时，`configSnapshot` 保存请求的 `judgeModel` 与 `judgePrompt`，逐用例的 `metrics.judgeModel` 保存裁判服务响应中的模型版本。

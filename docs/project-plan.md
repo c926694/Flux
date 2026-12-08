@@ -272,6 +272,7 @@ sequenceDiagram
 | `cron_jobs.schedule_type` / `schedule_expr` | `varchar` | 调度类型（`cron` / `interval` / `once`）与时间表达式 |
 | `cron_jobs.mode` | `varchar(16)` | 执行模式：`agent`（启动独立会话 Agent）或 `script`（直接跑受控脚本，零模型消耗） |
 | `cron_jobs.prompt` / `script_path` | `text` | 通过双级安全扫描的提示词或脚本路径 |
+| `cron_jobs.skill_name` | `varchar(64)` | 可选技能名称，定时 Agent 运行时读取该技能的正文 |
 | `cron_jobs.context_from_job_id` | `varchar(64)` | 可选前序定时任务逻辑外键，用于注入上一次关联任务输出 |
 | `cron_jobs.enabled` / `max_repeats` / `run_count` | `boolean` / `integer` | 启停标志、重复上限与已执行次数 |
 | `cron_jobs.next_run_at` | `timestamptz` INDEX | 下次到期时间，供调度器单条条件 `UPDATE` 原子抢占 |
@@ -316,14 +317,14 @@ sequenceDiagram
   - 结合 `js-tiktoken` 预估与真实响应 `usage.prompt_tokens` 触发压缩（默认窗口 75%）。
   - **三段划分**：保护 Head（开头锚定消息）与按 Token 预算计算的 Tail（窗口 2.5%，受下限 10K / 上限 25K 与触发阈值 50% 约束），切分点通过 `alignCutBoundary()` 向左调整至安全边界，绝不切断成对的 `assistant(tool_calls)` 与 `tool` 消息。
   - **两套分离提示词**：辅助模型摘要提示词要求沿用用户语言、屏蔽所有密钥为 `[REDACTED]`、按固定检查点骨架输出（`Goal`、`Constraints`、`Completed Actions`、`Active State`、`Key Decisions`、`Open Questions`、`Relevant Files`），二次压缩携带旧检查点做增量合并；塞回主对话时用 `SUMMARY_PREFIX` 与 `SUMMARY_END_MARKER` 包裹声明仅供背景参考。
-  - **结果验收与降级**：拒收 `finish_reason === "length"` 截断输出与拒答内容；遇到鉴权、配额或网络错误取消压缩并设置冷却期；遇到超时切换备用辅助模型重试一次，连续失败可降级为确定性本地兜底摘要；若曾剪除过 `skill_view` 内容则在检查点注入重载安全提示。
+  - **结果验收与降级**：拒收 `finish_reason === "length"` 的截断输出与拒答内容，并设置冷却期。遇到鉴权、配额或连接失败时也进入冷却期。摘要请求超时后，如果配置了备用助手模型，则尝试一次备用请求。可用路由均超时时生成确定性本地摘要，能够减少 Token 才保存。检查点覆盖 `skill_view` 内容时提示重新读取技能。
 
 ### 5.3 模块三：四层记忆与技能体系（`backend/src/memory/`）
 - **Layer 1 内置精选存储（`memory-store.ts`）**：
   - 维护 `memory`（默认 2200 字符）与 `user`（默认 1375 字符）两个分区，按 Unicode 码点严格计算字符容量（含条目分隔符）。
   - 提供 `memory` 工具批量原子接口 `operations: Array<{ action: "add" | "patch" | "remove", ... }>`：写入前执行严格提示词注入扫描；`patch` / `remove` 支持整条精确匹配、子串匹配、标点空白折叠容错匹配，未命中时返回词重合度最高的 3 条候选；编辑结果写入数据库并通过工具返回值即时通知本轮模型，不改写当前会话冻结的 `System Prompt`。
 - **Layer 2 会话原文检索（`tools/session-search-tool.ts`）**：
-  - 基于 PostgreSQL `messages` 表的 `search_tsv`（英文分词 BM25）与 `pg_trgm`（中文与代码子串）以及短词 `ILIKE` 兜底实现三级词法检索。
+  - 基于 PostgreSQL `messages` 表的 `search_tsv` 与 `ts_rank_cd` 处理英文全文排名，使用 `pg_trgm` 和 `ILIKE` 支持中文、代码子串及短词检索。
   - 支持五种形态：`DISCOVERY`（跨会话搜索，按血缘去重，隐藏 `subagent`/`eval` 来源，对 `cron` 来源降权防召回淹没）、`SEARCH-IN-SESSION`（会话内检索）、`SCROLL`（围绕锚点消息拉取前后窗口）、`READ`（读头尾与单条 2000 字符截断）、`BROWSE`（浏览近期会话）。
 - **Layer 3 语义记忆层（`memory-provider.ts`、`memory-manager.ts`、`providers/pgvector-provider.ts`、`scrubber.ts`、`redactor.ts`）**：
   - `MemoryProvider` 精简接口规范 + `PgVectorMemoryProvider` 实现（轮后由辅助模型抽取离散事实，检索 Top-K 相似旧事实后决策新增、合并更新或标记旧条目 `superseded`，生成 Embedding 写入 `external_memories` 表）。
@@ -337,24 +338,24 @@ sequenceDiagram
   - 同一轮模型返回多个互不依赖的只读工具时通过 `Promise.all` 并发执行；涉及写操作或终端命令按序执行并进入审批检查。
 - **分级审批网关（`approval-gate.ts`）**：
   - **自动放行（只读类）**：`read_file`、`search_files`、`list_dir`、`todo_list`、`session_search`、`skill_view`、`memory_search`、`web_search`、`web_fetch`。
-  - **暂停待审批（副作用类）**：`write_file`、`patch_file`、`delete_file`、`terminal`、`cronjob_manage`（写动作）、`skill_manage`。
+  - **暂停待审批（副作用类）**：`write_file`、`patch_file`、`delete_file`、`terminal`（受控操作）、`cronjob_manage`（写动作）、`skill_manage`。
   - 当会话 `permission_mode === "tiered"` 时，命中副作用工具立即创建 `tool_approvals` 挂起记录，通过 SSE 推送审批卡片并阻塞等待 `Promise` 决议（用户可点击批准、拒绝附理由、或一键切换本会话为 `full_access` 免确认模式）；客户端断开或超过审批等待上限自动转为 `expired` 并以结构化拒绝结果回传模型。
 
 ### 5.5 模块五：双后端执行环境与容器沙箱（`backend/src/tools/env/`）
 - **统一接口 `ExecutionEnvironment`**：定义 `initialize()`、`execute(command, opts)`、`cleanup()`。
 - **`LocalEnvironment`（`local.ts`）**：
   - 全部文件工具与命令严格限制在会话绑定的 `workspacePath` 内（先 `realpath` 解析符号链接再校验路径前缀）。
-  - 每次 `execute()` 通过 `child_process.spawn` 启动独立子进程，重放环境快照，末尾通过临时文件或哨兵标记持久化 `cwd`；超时按进程组终止；每 10 秒回调一次存活心跳。
+  - 终端支持 `pwd`、`cd` 与文件行数统计。会话在内存中保留 `cwd`；文件统计调用固定程序，超时按进程组终止，每 10 秒回调一次存活心跳。
 - **`DockerEnvironment`（`docker.ts`）**：
   - 通过 `dockerode` 按会话懒创建 1 个安全加固容器（`CapDrop: ["ALL"]`、`SecurityOpt: ["no-new-privileges:true"]`、CPU/内存/PID 上限、仅将工作区卷挂载至 `/workspace`）。
-  - 同一会话后续所有命令均通过 `docker exec` 在该容器内起独立 `bash -c` 进程执行，保持依赖与构建产物延续；会话关闭或空闲超时后统一执行 `stop + remove`；后端启动时孤儿清理器扫描回收残留容器。
+  - 容器使用只读工作区挂载与隔离网络，文件行数统计通过容器内固定程序执行。会话关闭或空闲超时后回收容器。
   - 区分“命令非零退出码（正常业务结果）”与“Docker 守护进程断连（`EnvironmentConnectionError`，不缓存坏实例）”。
 
 ### 5.6 模块六：定时任务调度与安全防线（`backend/src/cron/`）
 - **`CronScheduler`（`scheduler.ts`）**：
   - 在 Fastify `onReady` 启动 60 秒周期 Ticker，`onClose` 停止派发并等待当前短任务退出。
   - 通过单条 PostgreSQL 条件原子更新抢占到期任务并先行推进 `next_run_at`（支持 `cron-parser` 计算下一次触发时间与停机积压快进），保障多实例部署下的 At-Most-Once 语义。
-  - 支持 `script` 纯脚本模式（零模型开销）与 `agent` 独立会话模式（创建 `source='cron'` 独立会话，禁用 `cronjob_manage` 防自繁殖，绑定独立超时看门狗）。
+  - `script` 模式支持工作区 JSON 操作文件和操作者登记在 `CRON_SCRIPT_DIR` 中的 `.sh` 文件。Shell 脚本在一次性 Docker 容器中运行，容器禁用网络，根文件系统只读。`agent` 模式创建 `source='cron'` 的独立会话，提供只读工作区与会话工具，并设置独立超时。
 - **单工具压缩与双级提示词安全扫描（`cron-tool.ts`、`prompt-scan.ts`）**：
   - 对模型仅暴露单一动作导向工具 `cronjob_manage(action: "create" | "list" | "pause" | "resume" | "update" | "remove" | "run_now")`，避免多工具挤压每轮 Schema 预算。
   - 用户原始定时提示词走严格扫描（拦截提示词注入、读取 `.env`/私钥、凭据外传 `curl`/`wget` 命令及隐形零宽 Unicode，同时精准放行合法 Emoji ZWJ 序列）；拼装已审核 Skill 正文后走宽松注入指令扫描防止文档示例误杀。

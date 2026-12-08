@@ -488,7 +488,7 @@ export function MemoryCenter() {
                             >
                               {item.status}
                             </span>
-                            {item.score !== undefined && (
+                            {typeof item.score === "number" && (
                               <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">
                                 相似度 {(item.score * 100).toFixed(1)}%
                               </span>

@@ -9,6 +9,7 @@ import {
   Hash,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Plus,
   Shield,
   ShieldCheck,
@@ -64,6 +65,7 @@ export function ChatWorkspace() {
   const [showPromptModal, setShowPromptModal] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
   const [newPermission, setNewPermission] = useState<PermissionMode>("tiered");
+  const [titleDraft, setTitleDraft] = useState<{ id: string; value: string } | null>(null);
 
   const [input, setInput] = useState("");
   const [maxIterations, setMaxIterations] = useState(16);
@@ -138,11 +140,21 @@ export function ChatWorkspace() {
   const togglePermissionMutation = useMutation({
     mutationFn: ({ id, permissionMode }: { id: string; permissionMode: PermissionMode }) =>
       api.updateSession(id, { permissionMode }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      void queryClient.invalidateQueries({ queryKey: ["session-detail", activeSessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] });
     },
   });
+
+  const renameSession = useMutation({
+    mutationFn: ({ id, value }: { id: string; value: string }) => api.updateSession(id, { title: value.trim() }),
+    onSuccess: (updated) => {
+      setTitleDraft((draft) => draft?.id === updated.id ? null : draft);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] });
+    },
+  });
+  const activeTitleDraft = titleDraft?.id === activeSessionId ? titleDraft : null;
 
   // 消息更新时自动滚动至底部
   useEffect(() => {
@@ -213,6 +225,25 @@ export function ChatWorkspace() {
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let turnDone = false;
+
+    const finishTurn = async () => {
+      if (turnDone) return;
+      turnDone = true;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["messages", targetSessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["session-detail", targetSessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+        queryClient.invalidateQueries({ queryKey: ["todos", targetSessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["workspace-files", targetSessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["approvals", targetSessionId] }),
+      ]);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLiveTurn((prev) => (prev?.error ? prev : null));
+        setIsStreaming(false);
+      }
+    };
 
     const handleEvent = (event: TurnStreamEvent) => {
       switch (event.type) {
@@ -343,6 +374,7 @@ export function ChatWorkspace() {
           );
           break;
         case "turn_done":
+          void finishTurn();
           break;
       }
     };
@@ -355,23 +387,13 @@ export function ChatWorkspace() {
         controller.signal,
       );
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if (!turnDone && (err as Error).name !== "AbortError") {
         setLiveTurn((prev) =>
           prev ? { ...prev, error: (err as Error).message || "流式请求异常" } : prev,
         );
       }
     } finally {
-      abortRef.current = null;
-      setIsStreaming(false);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["messages", targetSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["session-detail", targetSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
-        queryClient.invalidateQueries({ queryKey: ["todos", targetSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["workspace-files", targetSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["approvals", targetSessionId] }),
-      ]);
-      setLiveTurn((prev) => (prev?.error ? prev : null));
+      await finishTurn();
     }
   };
 
@@ -476,9 +498,39 @@ export function ChatWorkspace() {
         {/* 会话顶栏 */}
         <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#1c2232] bg-[#0e1118] px-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="truncate text-sm font-semibold text-zinc-100">
-              {activeSession?.title || "Flux 工作台"}
-            </h1>
+            {activeTitleDraft ? (
+              <form className="flex min-w-0 items-center gap-1.5" onSubmit={(event) => {
+                event.preventDefault();
+                if (activeTitleDraft.value.trim() && !renameSession.isPending) renameSession.mutate(activeTitleDraft);
+              }}>
+                <input autoFocus aria-label="会话标题" maxLength={128} value={activeTitleDraft.value}
+                  disabled={renameSession.isPending}
+                  onChange={(event) => setTitleDraft({ ...activeTitleDraft, value: event.target.value })}
+                  onKeyDown={(event) => { if (event.key === "Escape" && !renameSession.isPending) setTitleDraft(null); }}
+                  className="min-w-0 max-w-64 rounded border border-[#262f42] bg-[#0c1018] px-2 py-1 text-sm text-zinc-100" />
+                <button type="submit" disabled={!activeTitleDraft.value.trim() || renameSession.isPending}
+                  className="shrink-0 px-1 text-xs text-sky-300 disabled:opacity-40">保存标题</button>
+                <button type="button" disabled={renameSession.isPending}
+                  onClick={() => setTitleDraft(null)}
+                  className="shrink-0 px-1 text-xs text-zinc-400">取消</button>
+              </form>
+            ) : (
+              <>
+                <h1 className="truncate text-sm font-semibold text-zinc-100">
+                  {activeSession?.title || "Flux 工作台"}
+                </h1>
+                {activeSession && (
+                  <button type="button" aria-label="编辑会话标题" title="编辑会话标题"
+                    onClick={() => {
+                      renameSession.reset();
+                      setTitleDraft({ id: activeSession.id, value: activeSession.title });
+                    }}
+                    className="shrink-0 text-zinc-400 hover:text-zinc-100">
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
             {activeSession?.workspacePath && (
               <span
                 title={activeSession.workspacePath}
@@ -549,6 +601,9 @@ export function ChatWorkspace() {
           </div>
         </div>
 
+        {activeTitleDraft && renameSession.isError && (
+          <p role="alert" className="px-4 py-1 text-xs text-rose-300">{renameSession.error.message}</p>
+        )}
         {/* 消息滚动列表 */}
         <div className="flex-1 overflow-y-auto px-4 py-5">
           <div className="mx-auto max-w-3xl space-y-5">

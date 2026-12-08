@@ -11,14 +11,14 @@ Flux 是基于 TypeScript 构建的通用自主工作台 Agent 平台，采用 F
   - Layer 2 PostgreSQL `tsvector` + `pg_trgm` 全文与中文子串会话检索
   - Layer 3 `pgvector` HNSW 语义事实记忆（围栏注入、流式标签清洗、出口密钥脱敏、串行异步队列与超时熔断器）
   - Layer 4 本地 `SKILL.md` 按需加载技能库
-- **分级人工审批与双后端执行环境**：只读工具自动并发执行，写文件与终端命令支持会话级分级审批或切换完全访问模式；支持本地工作区与 Docker 容器沙箱隔离执行。
+- **分级人工审批与双后端执行环境**：只读工具可并发执行，文件修改和受控终端操作走会话审批。本地执行与 Docker 执行均支持目录定位和文件行数统计。
 - **定时调度与离线评测**：60 秒 Ticker + PostgreSQL 原子抢占定时任务引擎（支持双级提示词安全扫描），以及全链路 Trace 录制、确定性不变量评测与上下文压缩保真度测试。
 
 ## 快速启动
 
 1. 复制环境变量配置并填入模型密钥：
    ```bash
-   cp .env.example .env
+   cp -n .env.example .env
    ```
 2. 启动 PostgreSQL 16（含 `pgvector` 与 `pg_trgm`）：
    ```bash
@@ -37,3 +37,13 @@ Flux 是基于 TypeScript 构建的通用自主工作台 Agent 平台，采用 F
 
 - 完整架构与功能设计：[docs/project-plan.md](./docs/project-plan.md)
 - 前后端 HTTP 与 SSE 接口规范：[docs/api-spec.md](./docs/api-spec.md)
+
+## 运行配置
+
+- Docker Compose 的前端端口为 `3020`，后端端口为 `3010`。从仓库根目录执行 `docker compose -f docker/docker-compose.yml up -d --build`，并用 `GET /api/health` 检查数据库连接。
+- 会话目录须位于 `WORKSPACE_ACCESS_ROOT` 下。Docker Compose 使用容器内的 `/workspace-data`。使用 Docker 执行环境时，将 `DOCKER_WORKSPACE_HOST_ROOT` 设为对应的宿主机绝对目录，并构建 `docker/sandbox.Dockerfile` 指定的镜像。
+- `terminal` 支持 `pwd`、`cd` 和 `count_lines`。定时任务的 `script` 模式接受工作区内的 JSON 操作文件，例如 `{"command":{"action":"count_lines","path":"notes.txt"}}`。Agent 定时任务使用只读工作区与会话工具，cron 表达式按 UTC 计算。
+- Docker Compose 将仓库的 `.cache/operator-scripts` 以只读方式挂载到后端。准备镜像时运行 `docker build -f docker/sandbox.Dockerfile -t flux-sandbox:latest docker`。定时任务页面填写该目录中预先放置的 `.sh` 文件名。脚本在无网络、无工作区挂载的 Docker 容器中运行。直接运行后端时，可通过 `CRON_SCRIPT_DIR` 指定工作区范围之外的脚本目录。
+- 本地 Embedding 模型首次使用时下载到 `.cache/huggingface`。可以配置兼容 OpenAI 的 Embeddings 服务。网页搜索可使用 `BRAVE_SEARCH_API_KEY`，主模型连接官方 DeepSeek 时也可使用已配置的 DeepSeek 密钥。
+- `builtin-invariants` 使用已有会话轨迹。压缩评测和实时 Agent 评测会按选项调用模型。
+- 模型裁判可通过 `EVAL_JUDGE_MODEL`、`EVAL_JUDGE_BASE_URL` 和 `EVAL_JUDGE_API_KEY` 独立配置。省略裁判模型时使用辅助模型。
