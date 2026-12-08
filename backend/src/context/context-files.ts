@@ -18,6 +18,11 @@ export function isWithin(root: string, path: string): boolean {
   return name !== ".." && !name.startsWith(`..${sep}`) && !isAbsolute(name);
 }
 
+export function permittedWorkspacePath(path: string) {
+  return !path.split(sep).some((part) =>
+    /^(?:\.env(?:\.|$)|\.git$|\.ssh$|id_(?:rsa|ed25519)(?:\.|$))|\.(?:pem|key)$/iu.test(part));
+}
+
 // 阻止项目文件中的常见提示词覆盖和凭据披露指令。
 export function assertSafePromptText(text: string, source: string) {
   const normalized = text.normalize("NFKC").replace(/[\u200B-\u200D\u2060\uFEFF]/gu, "");

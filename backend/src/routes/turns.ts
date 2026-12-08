@@ -6,13 +6,15 @@ import type { ConversationLoop } from "../core/agent-loop.js";
 import type { EmitTurnEvent } from "../core/events.js";
 import type { Database } from "../db/client.js";
 import { requireSession, sessionParams } from "./sessions.js";
+import { scopedWorkspace } from "./workspace.js";
 
 const turnBody = z.object({
   content: z.string().max(1_000_000).refine((text) => text.trim().length > 0 && !text.includes("\0"), "消息必须包含有效正文"),
   maxIterations: z.number().int().min(1).max(128).default(16),
 });
 
-export function registerTurnRoutes(app: FastifyInstance, db: Database, userId: string, loop: ConversationLoop, activeTurns: ActiveTurns) {
+export function registerTurnRoutes(app: FastifyInstance, db: Database, userId: string, loop: ConversationLoop, activeTurns: ActiveTurns,
+  accessRoot: string) {
   const routes = app.withTypeProvider<ZodTypeProvider>();
   routes.post("/api/sessions/:id/turns", {
     schema: { params: sessionParams, body: turnBody },
@@ -20,10 +22,17 @@ export function registerTurnRoutes(app: FastifyInstance, db: Database, userId: s
     const sessionId = request.params.id;
     const { turnId, controller } = activeTurns.start(sessionId);
     const { signal } = controller;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      activeTurns.release(sessionId);
+    };
     const close = () => controller.abort();
     reply.raw.once("close", close);
     try {
       const session = await requireSession(db, sessionId, userId);
+      await scopedWorkspace(session.workspacePath, accessRoot);
       if (signal.aborted || reply.raw.destroyed) return reply;
       reply.hijack();
       const response = reply.raw;
@@ -38,6 +47,7 @@ export function registerTurnRoutes(app: FastifyInstance, db: Database, userId: s
       response.flushHeaders();
 
       const emit: EmitTurnEvent = (name, payload) => {
+        if (name === "turn_done") release();
         if (!response.destroyed && !response.writableEnded) {
           response.write(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
         }
@@ -57,7 +67,7 @@ export function registerTurnRoutes(app: FastifyInstance, db: Database, userId: s
       return reply;
     } finally {
       reply.raw.removeListener("close", close);
-      activeTurns.release(sessionId);
+      release();
     }
   });
 

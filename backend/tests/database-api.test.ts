@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig, resolveProjectPath } from "../src/config.js";
+import { ModelClient } from "../src/core/model-client.js";
 import { TraceRecorder } from "../src/core/trace-recorder.js";
 import { createDatabase } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
 import { messages, prunedToolArchives, todos } from "../src/db/schema.js";
+import * as schema from "../src/db/schema.js";
+import { PgVectorMemoryProvider } from "../src/memory/providers/pgvector-provider.js";
 
 const config = { ...loadConfig(), DEFAULT_USER_ID: `api-test-${randomUUID()}` };
 const { client, db } = createDatabase(config.DATABASE_URL);
@@ -16,7 +21,8 @@ let workspace: string;
 let sessionId: string;
 
 beforeAll(async () => {
-  workspace = await mkdtemp(resolveProjectPath("workspace-data/.flux-api-"));
+  await mkdir(resolveProjectPath(".cache"), { recursive: true });
+  workspace = await mkdtemp(resolveProjectPath(".cache/flux-api-"));
   await writeFile(join(workspace, "README.md"), "工作区预览");
   await writeFile(join(workspace, "large.txt"), "a".repeat(200 * 1024 - 1) + "中文");
   await symlink(resolveProjectPath("docs/project-plan.md"), join(workspace, "external-link"));
@@ -61,6 +67,39 @@ test("真实迁移可重复执行，业务表包含索引且无物理外键", as
     /UNIQUE INDEX .+ \(session_id, seq\)/u, /UNIQUE INDEX .+ \(session_id, item_key\)/u,
   ]) {
     expect(indexes.some((row) => expected.test(row.indexdef))).toBe(true);
+  }
+});
+
+test("HNSW 候选不足时按距离返回符合用户与状态条件的记忆", async () => {
+  const isolated = postgres(config.DATABASE_URL, { max: 1 });
+  try {
+    await isolated`CREATE TEMP TABLE external_memories (LIKE public.external_memories INCLUDING ALL)`;
+    await isolated`INSERT INTO external_memories (id, user_id, fact_text, status, embedding)
+      SELECT 'near-' || i, CASE WHEN i % 3 = 0 THEN 'other' ELSE 'owner' END,
+        'nearby', CASE i % 3 WHEN 0 THEN 'active' WHEN 1 THEN 'superseded' ELSE 'deleted' END,
+        ('[1,' || (i / 100000.0)::text || repeat(',0', 382) || ']')::vector
+      FROM generate_series(1, 480) AS i`;
+    await isolated`INSERT INTO external_memories (id, user_id, fact_text, status, embedding)
+      SELECT 'eligible-' || i, 'owner', 'eligible', 'active',
+        ('[1,' || i::text || repeat(',0', 382) || ']')::vector
+      FROM generate_series(1, 12) AS i`;
+    await isolated`ANALYZE external_memories`;
+    // 固定查询计划，确保小规模测试数据也经过 HNSW 候选扫描。
+    await isolated`SET enable_sort = off`;
+    await isolated`SET hnsw.iterative_scan = 'off'`;
+    const vector = [1, ...Array<number>(383).fill(0)];
+    const indexed = await isolated`SELECT id FROM external_memories WHERE user_id = 'owner' AND status = 'active'
+      ORDER BY embedding <=> ${JSON.stringify(vector)}::vector LIMIT 5`;
+    expect(indexed).toHaveLength(0);
+
+    const provider = new PgVectorMemoryProvider(drizzle(isolated, { schema }), new ModelClient(config), config);
+    const results = await provider["nearest"]("owner", vector, "active", 5);
+    expect(results.map(({ id }) => id)).toEqual(["eligible-1", "eligible-2", "eligible-3", "eligible-4", "eligible-5"]);
+    expect(results.map(({ score }) => score)).toEqual([1, 2, 3, 4, 5].map((value) =>
+      expect.closeTo(1 / Math.hypot(1, value), 6)));
+    expect(await provider["nearest"]("missing", vector, "active", 5)).toEqual([]);
+  } finally {
+    await isolated.end();
   }
 });
 
@@ -130,6 +169,9 @@ test("会话、工作区、消息、归档和待办经真实 HTTP handler 读写
   expect(listTraces.json().turns).toMatchObject([
     { turnId, eventCount: 2, exitReason: "completed", inputTokens: 10, outputTokens: 2, cachedTokens: 4 },
   ]);
+  const exported = await app.inject(`/api/traces/${turnId}?format=jsonl`);
+  expect(exported.headers["content-type"]).toMatch(/^application\/x-ndjson/u);
+  expect(exported.body.trim().split("\n").map((line) => JSON.parse(line).seq)).toEqual([1, 2]);
   expect((await app.inject({ method: "POST", url: `${base}/abort` })).json()).toEqual({ aborted: false, turnId: null });
 });
 

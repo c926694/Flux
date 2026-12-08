@@ -10,9 +10,12 @@ export type MessageWrite = typeof messages.$inferInsert;
 export async function readTurnHistory(db: Database, sessionId: string) {
   const [history, nextSeq] = await Promise.all([
     db.select({
+      id: messages.id, sessionId: messages.sessionId, turnId: messages.turnId, seq: messages.seq,
       role: messages.role, content: messages.content, toolCallsJson: messages.toolCallsJson, toolCallId: messages.toolCallId,
+      toolName: messages.toolName, prunedArchiveId: messages.prunedArchiveId, isCheckpoint: messages.isCheckpoint,
+      checkpointAfterSeq: messages.checkpointAfterSeq,
     }).from(messages).where(and(eq(messages.sessionId, sessionId), eq(messages.isCompacted, false)))
-      .orderBy(asc(messages.seq)),
+      .orderBy(sql`coalesce(${messages.checkpointAfterSeq}, ${messages.seq})`, asc(messages.seq)),
     readNextSequence(db, sessionId),
   ]);
   return { history, nextSeq };

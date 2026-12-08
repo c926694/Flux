@@ -79,6 +79,7 @@ export class ModelClient {
   readonly #primary: ModelRoute;
   readonly #auxiliary: ModelRoute;
   readonly #fallback?: ModelRoute;
+  readonly #judge: ModelRoute;
 
   constructor(config: Config) {
     this.#primary = createRoute(config.LLM_BASE_URL, config.LLM_API_KEY, config.LLM_MODEL);
@@ -87,6 +88,11 @@ export class ModelClient {
       config.AUX_LLM_API_KEY ?? config.LLM_API_KEY,
       config.AUX_LLM_MODEL ?? config.LLM_MODEL,
     );
+    this.#judge = config.EVAL_JUDGE_MODEL ? createRoute(
+      config.EVAL_JUDGE_BASE_URL ?? config.LLM_BASE_URL,
+      config.EVAL_JUDGE_API_KEY ?? config.LLM_API_KEY,
+      config.EVAL_JUDGE_MODEL,
+    ) : this.#auxiliary;
     if (config.FALLBACK_LLM_MODEL) {
       this.#fallback = createRoute(
         config.FALLBACK_LLM_BASE_URL ?? config.LLM_BASE_URL,
@@ -126,7 +132,33 @@ export class ModelClient {
   }
 
   async auxiliary(messages: ChatCompletionMessageParam[], signal: AbortSignal, maxTokens: number) {
-    const route = this.#auxiliary;
+    const result = await this.auxiliaryResult(messages, signal, maxTokens);
+    if (result.finishReason !== "stop" || result.refusal || !result.text.trim()) throw new Error("辅助模型未返回完整文本");
+    return result.text;
+  }
+
+  async auxiliaryResult(messages: ChatCompletionMessageParam[], signal: AbortSignal, maxTokens: number, fallback = false) {
+    const route = fallback ? this.#fallback : this.#auxiliary;
+    if (!route) throw new Error("没有配置备用模型");
+    return this.complete(route, messages, signal, maxTokens, fallback ? 1 : 3);
+  }
+
+  get hasFallback() { return this.#fallback !== undefined; }
+
+  get judgeModel() { return this.#judge.model; }
+
+  async judge(messages: ChatCompletionMessageParam[], signal: AbortSignal) {
+    const result = await this.complete(this.#judge, messages, signal, 16, 3);
+    const verdict = result.text.trim().toUpperCase();
+    if (result.finishReason !== "stop" || result.refusal || (verdict !== "YES" && verdict !== "NO")) {
+      throw new Error("裁判模型未返回有效判定");
+    }
+    return { passed: verdict === "YES", model: result.model };
+  }
+
+  // 非流式模型共用重试逻辑，同时保留服务端报告的模型版本。
+  private async complete(route: ModelRoute, messages: ChatCompletionMessageParam[], signal: AbortSignal,
+    maxTokens: number, attempts: number) {
     const parameters: ChatCompletionCreateParamsNonStreaming = {
       model: route.model,
       messages,
@@ -138,13 +170,11 @@ export class ModelClient {
       try {
         const response = await route.client.chat.completions.create(parameters, { signal });
         const choice = response.choices[0];
-        if (choice?.finish_reason !== "stop" || !choice.message.content?.trim()) {
-          throw new Error("辅助模型未返回完整文本");
-        }
-        return choice.message.content;
+        return { text: choice?.message.content ?? "", finishReason: choice?.finish_reason ?? null,
+          refusal: choice?.message.refusal ?? null, model: response.model };
       } catch (error) {
         signal.throwIfAborted();
-        if (attempt >= 2 || !retryable(error)) throw error;
+        if (attempt + 1 >= attempts || !retryable(error)) throw error;
         await delay(retryDelay(error, attempt), undefined, { signal });
       }
     }

@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isWithin } from "../context/context-files.js";
+import { isWithin, permittedWorkspacePath } from "../context/context-files.js";
 import { ApiError } from "../errors.js";
 
 const previewLimit = 200 * 1024;
@@ -16,14 +16,23 @@ export async function workspaceRoot(path: string): Promise<string> {
   throw new ApiError(400, "VALIDATION_ERROR", "工作区必须是可访问的目录");
 }
 
+export async function scopedWorkspace(path: string, accessRoot: string) {
+  const root = await workspaceRoot(path);
+  const access = await workspaceRoot(accessRoot);
+  if (!isWithin(access, root) || !permittedWorkspacePath(relative(access, root))) {
+    throw new ApiError(400, "VALIDATION_ERROR", "工作区必须位于服务配置的目录内");
+  }
+  return root;
+}
+
 export async function browseWorkspace(workspacePath: string, path: string, mode: "tree" | "content") {
   try {
     const root = await realpath(workspacePath);
     if (root !== workspacePath) throw new ApiError(400, "VALIDATION_ERROR", "工作区路径已经改变");
     const candidate = resolve(root, path);
-    if (isAbsolute(path) || !isWithin(root, candidate)) throw invalidPath();
+    if (isAbsolute(path) || !isWithin(root, candidate) || !permittedWorkspacePath(relative(root, candidate))) throw invalidPath();
     const target = await realpath(candidate);
-    if (!isWithin(root, target)) throw invalidPath();
+    if (!isWithin(root, target) || !permittedWorkspacePath(relative(root, target))) throw invalidPath();
     const currentPath = displayPath(root, candidate);
     const info = await stat(target);
     if (mode === "content") {
@@ -56,7 +65,8 @@ function displayPath(root: string, path: string) {
 async function describeEntry(root: string, path: string) {
   try {
     const target = await realpath(path);
-    if (!isWithin(root, target)) return null;
+    if (!isWithin(root, target) || !permittedWorkspacePath(relative(root, path)) ||
+      !permittedWorkspacePath(relative(root, target))) return null;
     const info = await stat(target);
     if (!info.isDirectory() && !info.isFile()) return null;
     return {

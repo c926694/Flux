@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { eq } from "drizzle-orm";
 import type { FastifyBaseLogger } from "fastify";
-import { getEncoding } from "js-tiktoken";
+import OpenAI from "openai";
 import type { ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
 import type { SystemPromptBuilder } from "../context/prompt-builder.js";
+import { estimateTokens, TokenBudget } from "../context/token-budget.js";
 import type { Database } from "../db/client.js";
 import { sessions, type JsonRecord, type ToolCall } from "../db/schema.js";
 import { ApiError } from "../errors.js";
+import { StreamingContextScrubber } from "../memory/scrubber.js";
 import type { EmitTurnEvent, ExitReason, RiskLevel, ToolOutcome } from "./events.js";
 import { IterationBudget } from "./iteration-budget.js";
 import type { ModelClient, ModelResult } from "./model-client.js";
@@ -22,7 +24,7 @@ export type TurnInput = {
   signal: AbortSignal;
 };
 
-type TurnContext = {
+export type TurnContext = {
   session: Session;
   turnId: string;
   userText: string;
@@ -30,10 +32,11 @@ type TurnContext = {
   emit: EmitTurnEvent;
 };
 
-type ToolContext = TurnContext & { iteration: number; toolCallId: string };
+export type ToolContext = TurnContext & { iteration: number; toolCallId: string };
 
 export interface ToolRegistry {
   definitions(context: TurnContext): ChatCompletionTool[];
+  isReadOnly?(name: string): boolean;
   prepare(call: ToolCall, context: ToolContext): {
     arguments: JsonRecord;
     riskLevel: RiskLevel;
@@ -42,10 +45,13 @@ export interface ToolRegistry {
 }
 
 export interface ContextCompressor {
-  prepare(context: TurnContext, history: ChatCompletionMessageParam[]): Promise<ChatCompletionMessageParam[]>;
+  prepare(context: TurnContext, history: ChatCompletionMessageParam[], pressure: {
+    prompt: string; tools: ChatCompletionTool[]; budget: TokenBudget; force?: boolean;
+  }): Promise<ChatCompletionMessageParam[]>;
 }
 
 export interface MemoryManager {
+  syncAll?(context: TurnContext, answer: string): void;
   recall(context: TurnContext): Promise<{
     content: string;
     items: { id: string; factText: string; score: number }[];
@@ -59,6 +65,7 @@ type Dependencies = {
   titles: TitleGenerator;
   logger: FastifyBaseLogger;
   contextWindow: number;
+  compressionRatio?: number;
   contextCompressor?: ContextCompressor;
   memoryManager?: MemoryManager;
   toolRegistry?: ToolRegistry;
@@ -74,7 +81,6 @@ type TurnState = {
 };
 
 const closingInstruction = "工具调用预算已用尽。请依据已有的观察给出最终回复，并明确剩余工作或无法确认的结论。";
-let encoding: ReturnType<typeof getEncoding> | undefined;
 
 export class ConversationLoop {
   constructor(private readonly deps: Dependencies) {}
@@ -96,7 +102,7 @@ export class ConversationLoop {
     let exitReason: ExitReason;
 
     try {
-      const history = await this.startTurn(context, state, trace);
+      const history = await this.startTurn(context, state, trace, input.maxIterations);
       exitReason = await this.iterate(context, state, trace, budget, history);
     } catch (error) {
       exitReason = context.signal.aborted ? "cancelled" : "failed";
@@ -109,15 +115,18 @@ export class ConversationLoop {
       iterationsUsed: budget.used, graceCallUsed: state.graceCallUsed,
     });
     await trace.flush();
-    if (exitReason === "completed" && session.title === "") await this.updateTitle(context, state.answer);
+    if ((exitReason === "completed" || exitReason === "budget_exhausted") && state.answer) {
+      this.deps.memoryManager?.syncAll?.(context, state.answer);
+    }
     emit("turn_done", {
       turnId, exitReason, assistantMessageId: state.assistantMessageId,
       iterationsUsed: budget.used, graceCallUsed: state.graceCallUsed,
     });
+    if (exitReason === "completed" && session.title === "") await this.updateTitle(context, state.answer);
   }
 
   // 保存用户原文。召回内容和模型请求格式只作用于本轮请求副本。
-  private async startTurn(context: TurnContext, state: TurnState, trace: TraceRecorder) {
+  private async startTurn(context: TurnContext, state: TurnState, trace: TraceRecorder, maxIterations: number) {
     context.signal.throwIfAborted();
     const { db, prompts } = this.deps;
     const { history, nextSeq } = await readTurnHistory(db, context.session.id);
@@ -129,7 +138,7 @@ export class ConversationLoop {
     const user = this.message(context, state, { role: "user", content: context.userText });
     await persistTurnStep(db, context.session.id, [user]);
     state.started = true;
-    trace.record("turn_started", { userMessageId: user.id, systemPromptHash: frozen.hash });
+    trace.record("turn_started", { userMessageId: user.id, systemPromptHash: frozen.hash, maxIterations });
     await trace.flush();
     context.emit("turn_start", {
       turnId: context.turnId, sessionId: context.session.id,
@@ -151,41 +160,70 @@ export class ConversationLoop {
     initialHistory: ChatCompletionMessageParam[]): Promise<ExitReason> {
     let history = initialHistory;
     const tools = this.deps.toolRegistry?.definitions(context) ?? [];
+    const tokenBudget = new TokenBudget(this.deps.contextWindow, this.deps.compressionRatio);
+    let rejectedTokens: number | undefined;
     for (;;) {
       context.signal.throwIfAborted();
       const grace = budget.remaining === 0;
       const iteration = budget.used + 1;
+      const activeTools = grace ? [] : tools;
       if (this.deps.contextCompressor) {
-        history = await this.deps.contextCompressor.prepare(context, history);
-        const [row] = await this.deps.db.select({ systemPromptHash: sessions.systemPromptHash })
-          .from(sessions).where(eq(sessions.id, context.session.id));
-        context.session.systemPromptHash = row?.systemPromptHash ?? null;
-        state.nextSeq = await readNextSequence(this.deps.db, context.session.id);
+        const current = await this.deps.prompts.getForSession(context.session);
+        const count = context.session.compressionCount;
+        history = await this.deps.contextCompressor.prepare(context, history, {
+          prompt: current.prompt, tools: activeTools, budget: tokenBudget, force: rejectedTokens !== undefined,
+        });
+        if (count !== context.session.compressionCount) {
+          const [row] = await this.deps.db.select({ systemPromptHash: sessions.systemPromptHash })
+            .from(sessions).where(eq(sessions.id, context.session.id));
+          context.session.systemPromptHash = row?.systemPromptHash ?? null;
+          state.nextSeq = await readNextSequence(this.deps.db, context.session.id);
+        }
       }
       const frozen = await this.deps.prompts.getForSession(context.session);
       context.session.systemPromptHash = frozen.hash;
       const request: ChatCompletionMessageParam[] = [{ role: "system", content: frozen.prompt }, ...history];
       if (grace) request.push({ role: "user", content: closingInstruction });
-      const activeTools = grace ? [] : tools;
-
-      const modelResult = await this.deps.model.stream({
+      if (rejectedTokens !== undefined && estimateTokens(request) >= rejectedTokens) throw contextOverflowError();
+      const scrubber = new StreamingContextScrubber();
+      const emitText = (delta: string) => {
+        if (!delta) return;
+        state.pendingText += delta;
+        context.emit("text_delta", { turnId: context.turnId, iteration, delta });
+      };
+      let modelResult: ModelResult;
+      let requestSeq: number | undefined;
+      try {
+        modelResult = await this.deps.model.stream({
         messages: request, tools: activeTools, signal: context.signal,
         onAttempt: ({ model, attempt, fallback }) => {
           if (!grace) budget.consume();
           state.graceCallUsed ||= grace;
-          trace.record("model_request", {
+          const seq = trace.record("model_request", {
             iteration, attempt, model, fallback, grace,
             systemPromptHash: frozen.hash, toolNames: activeTools.map((tool) => tool.type === "function" ? tool.function.name : tool.type),
+            ...(requestSeq === undefined ? { messages: request } : { requestSeq }),
           });
+          requestSeq ??= seq;
         },
         onRetryableFailure: () => {
           if (!grace) budget.refund();
         },
-        onDelta: (delta) => {
-          state.pendingText += delta;
-          context.emit("text_delta", { turnId: context.turnId, iteration, delta });
-        },
-      });
+        onDelta: (delta) => emitText(scrubber.push(delta)),
+        });
+      } catch (error) {
+        if (!contextOverflow(error)) throw error;
+        if (rejectedTokens !== undefined || !this.deps.contextCompressor || state.pendingText) throw contextOverflowError();
+        if (!grace) budget.refund();
+        rejectedTokens = estimateTokens(request);
+        continue;
+      }
+      rejectedTokens = undefined;
+      emitText(scrubber.finish());
+      modelResult.text = state.pendingText;
+      if (modelResult.usage) {
+        tokenBudget.observe({ system: frozen.prompt, items: history, tools: activeTools }, modelResult.usage);
+      }
 
       const modelError = invalidModelResult(modelResult, grace);
       if (modelError) {
@@ -212,9 +250,22 @@ export class ConversationLoop {
       role: "assistant", content: result.text, toolCallsJson: result.toolCalls.length ? result.toolCalls : null,
     });
     const rows: [typeof assistant, ...(typeof assistant)[]] = [assistant];
-    for (const call of result.toolCalls) {
-      const output = await this.executeTool(context, trace, iteration, call);
-      rows.push(this.message(context, state, { role: "tool", content: output, toolName: call.name, toolCallId: call.id }));
+    const readOnly = (call: ToolCall) => this.deps.toolRegistry?.isReadOnly?.(call.name) === true;
+    for (let index = 0; index < result.toolCalls.length;) {
+      const call = result.toolCalls[index];
+      if (!call) break;
+      let end = index + 1;
+      if (readOnly(call)) {
+        while (end < result.toolCalls.length && readOnly(result.toolCalls[end]!)) end += 1;
+      }
+      const batch = result.toolCalls.slice(index, end);
+      const results = await Promise.all(batch.map(async (item) => ({
+        call: item, output: await this.executeTool(context, trace, iteration, item),
+      })));
+      for (const item of results) rows.push(this.message(context, state, {
+        role: "tool", content: item.output, toolName: item.call.name, toolCallId: item.call.id,
+      }));
+      index = end;
     }
     return rows;
   }
@@ -254,7 +305,7 @@ export class ConversationLoop {
   private async saveModelStep(context: TurnContext, trace: TraceRecorder, iteration: number,
     request: ChatCompletionMessageParam[], rows: MessageWrite[], result: ModelResult) {
     const usage = result.usage ?? { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
-    const estimatedContextTokens = result.usage ? usage.inputTokens + usage.outputTokens : estimateTokens(request, result.text);
+    const estimatedContextTokens = result.usage ? usage.inputTokens + usage.outputTokens : estimateTokens(request) + estimateTokens(result.text);
     const totals = await persistTurnStep(this.deps.db, context.session.id, rows, { ...usage, estimatedContextTokens });
     const event = {
       turnId: context.turnId, iteration, ...usage, ...totals, estimatedContextTokens, contextWindow: this.deps.contextWindow,
@@ -291,7 +342,7 @@ export class ConversationLoop {
   // 标题可异步生成，用户已填写的标题将保留。
   private async updateTitle(context: TurnContext, answer: string) {
     try {
-      const title = await this.deps.titles.generate(context.session.id, context.userText, answer, context.signal);
+      const title = await this.deps.titles.generate(context.session.id, context.userText, answer);
       if (title) context.emit("title_updated", { sessionId: context.session.id, title });
     } catch (error) {
       if (!context.signal.aborted) this.deps.logger.warn({ err: error, sessionId: context.session.id }, "会话标题生成失败");
@@ -311,7 +362,7 @@ function invalidModelResult(result: ModelResult, grace: boolean) {
 }
 
 // 按 Chat Completions 格式恢复工具调用与结果的对应关系。
-function toModelMessage(message: Pick<Message, "role"> & Partial<Pick<Message, "content" | "toolCallsJson" | "toolCallId">>): ChatCompletionMessageParam {
+export function toModelMessage(message: Pick<Message, "role"> & Partial<Pick<Message, "content" | "toolCallsJson" | "toolCallId">>): ChatCompletionMessageParam {
   const content = message.content ?? "";
   if (message.role === "tool") {
     if (!message.toolCallId) throw new Error("工具结果缺少调用标识");
@@ -325,7 +376,11 @@ function toModelMessage(message: Pick<Message, "role"> & Partial<Pick<Message, "
   return { role: message.role, content };
 }
 
-function estimateTokens(request: ChatCompletionMessageParam[], text: string) {
-  encoding ??= getEncoding("o200k_base");
-  return encoding.encode(JSON.stringify(request) + text, [], []).length;
+function contextOverflow(error: unknown) {
+  return error instanceof OpenAI.APIError && (error.status === 413 ||
+    (error.status === 400 && (error.code === "context_length_exceeded" || /context (?:length|window)|maximum.*tokens/iu.test(error.message))));
+}
+
+function contextOverflowError() {
+  return new ApiError(502, "CONTEXT_LIMIT_EXCEEDED", "模型拒绝了过长的上下文，无法继续当前轮次");
 }

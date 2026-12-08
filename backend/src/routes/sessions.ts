@@ -9,7 +9,7 @@ import type { SystemPromptBuilder } from "../context/prompt-builder.js";
 import type { Database } from "../db/client.js";
 import { cronRuns, externalMemories, memoryEntries, messages, prunedToolArchives, sessions, todos, toolApprovals, traceEvents } from "../db/schema.js";
 import { ApiError } from "../errors.js";
-import { browseWorkspace, workspaceRoot } from "./workspace.js";
+import { browseWorkspace, scopedWorkspace } from "./workspace.js";
 
 const id = z.string().min(1).max(64).refine((value) => !value.includes("\0"));
 export const sessionParams = z.object({ id });
@@ -17,7 +17,7 @@ const source = z.enum(["web", "cron", "subagent", "eval"]);
 const permissionMode = z.enum(["tiered", "full_access"]);
 const title = z.string().trim().max(128).refine((value) => !value.includes("\0"));
 const flag = z.enum(["true", "false"]).transform((value) => value === "true").default(true);
-const { searchTsv: _searchTsv, toolCallsJson, ...messageColumns } = getTableColumns(messages);
+const { searchTsv: _searchTsv, checkpointAfterSeq: _checkpointAfterSeq, toolCallsJson, ...messageColumns } = getTableColumns(messages);
 
 type Session = typeof sessions.$inferSelect;
 
@@ -36,9 +36,10 @@ type SessionsDeps = {
   config: Config;
   prompts: SystemPromptBuilder;
   activeTurns: ActiveTurns;
+  releaseEnvironment: (id: string) => Promise<void>;
 };
 
-export function registerSessionRoutes(app: FastifyInstance, { db, config, prompts, activeTurns }: SessionsDeps) {
+export function registerSessionRoutes(app: FastifyInstance, { db, config, prompts, activeTurns, releaseEnvironment }: SessionsDeps) {
   const routes = app.withTypeProvider<ZodTypeProvider>();
   const userId = config.DEFAULT_USER_ID;
   const contextWindow = config.LLM_CONTEXT_WINDOW;
@@ -51,7 +52,8 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
       source: source.default("web"),
     }) },
   }, async ({ body }, reply) => {
-    const path = await workspaceRoot(body.workspacePath ? resolveProjectPath(body.workspacePath) : config.DEFAULT_WORKSPACE_PATH);
+    const path = await scopedWorkspace(body.workspacePath ? resolveProjectPath(body.workspacePath) : config.DEFAULT_WORKSPACE_PATH,
+      config.WORKSPACE_ACCESS_ROOT);
     if (Array.from(path).length > 512) throw new ApiError(400, "VALIDATION_ERROR", "工作区路径超过 512 字符");
     const id = `sess_${randomUUID()}`;
     const createdAt = new Date();
@@ -103,7 +105,11 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
   });
 
   routes.delete("/api/sessions/:id", { schema: { params: sessionParams } }, async ({ params }) => {
-    await activeTurns.duringDelete(params.id, () => deleteSession(db, params.id, userId));
+    await activeTurns.duringDelete(params.id, async () => {
+      await requireSession(db, params.id, userId);
+      await releaseEnvironment(params.id);
+      await deleteSession(db, params.id, userId);
+    });
     return { deleted: true, id: params.id };
   });
 
@@ -133,6 +139,7 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
     }) },
   }, async ({ params, query }) => {
     const session = await requireSession(db, params.id, userId);
+    await scopedWorkspace(session.workspacePath, config.WORKSPACE_ACCESS_ROOT);
     return browseWorkspace(session.workspacePath, query.path, query.mode);
   });
 

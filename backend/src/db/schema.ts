@@ -99,6 +99,8 @@ export const messages = pgTable("messages", {
   isCompacted: boolean("is_compacted").notNull().default(false),
   // 消息是否为压缩检查点
   isCheckpoint: boolean("is_checkpoint").notNull().default(false),
+  // 检查点在活动上下文中的插入位置。
+  checkpointAfterSeq: integer("checkpoint_after_seq"),
   // 消息写入时间
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
@@ -234,6 +236,8 @@ export const cronJobs = pgTable("cron_jobs", {
   mode: varchar("mode", { length: 16 }).$type<CronMode>().notNull(),
   // Agent 执行时使用的任务提示词
   prompt: text("prompt"),
+  // 运行时加载正文的技能名称
+  skillName: varchar("skill_name", { length: 64 }),
   // 脚本模式使用的文件路径
   scriptPath: text("script_path"),
   // 提供上次运行输出的任务标识

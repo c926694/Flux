@@ -17,7 +17,8 @@ let skills: string;
 
 beforeAll(async () => {
   await migrate(client);
-  workspace = await mkdtemp(resolveProjectPath("workspace-data/.flux-prompt-"));
+  await mkdir(resolveProjectPath(".cache"), { recursive: true });
+  workspace = await mkdtemp(resolveProjectPath(".cache/flux-prompt-"));
   skills = join(workspace, "skills");
   await mkdir(join(skills, "read-notes"), { recursive: true });
   await writeFile(join(skills, "read-notes", "SKILL.md"), "---\nname: read-notes\ndescription: 读取项目记录\n---\n正文不进入技能索引");

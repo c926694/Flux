@@ -4,13 +4,30 @@ import { sessions } from "../db/schema.js";
 import type { ModelClient } from "./model-client.js";
 
 export class TitleGenerator {
+  readonly #pending = new Set<string>();
+  readonly #shutdown = new AbortController();
+
   constructor(private readonly db: Database, private readonly model: ModelClient) {}
 
-  async generate(sessionId: string, userText: string, answer: string, signal: AbortSignal) {
+  stop() { this.#shutdown.abort(); }
+
+  async generate(sessionId: string, userText: string, answer: string) {
+    if (this.#pending.has(sessionId) || this.#shutdown.signal.aborted) return;
+    this.#pending.add(sessionId);
+    try {
+      return await this.generateTitle(sessionId, userText, answer);
+    } finally {
+      this.#pending.delete(sessionId);
+    }
+  }
+
+  // 对话结束后仍可保存标题，服务关闭时停止模型请求。
+  private async generateTitle(sessionId: string, userText: string, answer: string) {
+    const signal = AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(8000)]);
     const raw = await this.model.auxiliary([
       { role: "system", content: "用用户的语言写一个 3 至 7 词的会话标题。只输出一行标题正文，不加引号、编号或 Markdown。" },
       { role: "user", content: `用户消息：${userText.slice(0, 4000)}\n助手回复：${answer.slice(0, 4000)}` },
-    ], AbortSignal.any([signal, AbortSignal.timeout(8000)]), 96);
+    ], signal, 96);
     const title = this.normalizeTitle(raw);
     signal.throwIfAborted();
     const [updated] = await this.db.update(sessions).set({ title, updatedAt: new Date() })

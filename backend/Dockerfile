@@ -1,16 +1,21 @@
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,id=flux-backend-npm,target=/root/.npm ONNXRUNTIME_NODE_INSTALL=skip npm ci \
+    --no-audit --no-fund --fetch-retries=4 --fetch-timeout=240000
 COPY tsconfig*.json ./
 COPY src ./src
-RUN npm run build
+RUN npm run build && npm prune --omit=dev --offline --no-audit --no-fund
 
 FROM node:22-bookworm-slim
 WORKDIR /app
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    WORKSPACE_ACCESS_ROOT=/workspace-data \
+    DEFAULT_WORKSPACE_PATH=/workspace-data/default \
+    SKILLS_DIR=/app/skills \
+    FLUX_CACHE_DIR=/app/.cache
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY src/db/migrations ./src/db/migrations
 EXPOSE 3010
