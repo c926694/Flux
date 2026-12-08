@@ -36,7 +36,7 @@ beforeAll(async () => {
   await app.ready();
 
   const created = await app.inject({ method: "POST", url: "/api/sessions", payload: {
-    title: "集成测试", workspacePath: workspace, source: "web", permissionMode: "tiered",
+    title: "集成测试", workspacePath: workspace, source: "web",
   } });
   expect(created.statusCode, created.body).toBe(201);
   sessionId = created.json().id;
@@ -68,6 +68,40 @@ test("SQLite 迁移可重复执行，包含 12 张业务表及 FTS5 索引", () 
   const names = client.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger')").pluck().all();
   expect(names).toEqual(expect.arrayContaining(["messages_fts", "messages_fts_trigram", "messages_fts_insert",
     "messages_fts_update", "messages_fts_delete", "messages_session_seq_uq", "todos_session_item_uq"]));
+});
+
+test("旧会话升级为 normal，保留其他模式和冻结提示词", () => {
+  const { client: legacy } = createDatabase(join(directory, "legacy.db"));
+  try {
+    legacy.exec(`CREATE TABLE sessions (
+      id text PRIMARY KEY, permission_mode text NOT NULL DEFAULT 'tiered', system_prompt_hash text
+    );
+    INSERT INTO sessions (id, system_prompt_hash) VALUES ('old', 'frozen');
+    INSERT INTO sessions VALUES ('full', 'full_access', 'full-frozen');
+    PRAGMA user_version = 1;`);
+    migrate(legacy);
+    migrate(legacy);
+    expect(legacy.pragma("user_version", { simple: true })).toBe(2);
+    expect(legacy.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual([
+      { id: "full", permission_mode: "full_access", system_prompt_hash: "full-frozen" },
+      { id: "old", permission_mode: "normal", system_prompt_hash: "frozen" },
+    ]);
+  } finally {
+    legacy.close();
+  }
+});
+
+test("默认模式为 normal，切换四种模式保留冻结提示词", async () => {
+  const url = "/api/sessions/" + sessionId;
+  const initial = (await app.inject(url)).json();
+  expect(initial.permissionMode).toBe("normal");
+  expect(initial.systemPromptHash).toMatch(/^[a-f0-9]{64}$/u);
+  for (const permissionMode of ["ask", "plan", "full_access", "normal"]) {
+    const result = await app.inject({ method: "PATCH", url, payload: { permissionMode } });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toMatchObject({ permissionMode, systemPromptHash: initial.systemPromptHash });
+    expect((await app.inject(url)).json().systemPrompt).toBe(initial.systemPrompt);
+  }
 });
 
 test("精确向量检索按余弦相似度排序并隔离用户和状态", async () => {

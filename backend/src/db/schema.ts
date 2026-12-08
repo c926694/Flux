@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { blob, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export type SessionSource = "web" | "cron" | "subagent" | "eval";
-export type PermissionMode = "tiered" | "full_access";
+export type PermissionMode = "ask" | "plan" | "normal" | "full_access";
 export type MessageRole = "user" | "assistant" | "tool";
 export type MemoryTarget = "memory" | "user";
 export type ExternalMemoryStatus = "active" | "superseded" | "deleted";
@@ -47,7 +47,7 @@ export const sessions = sqliteTable("sessions", {
   // 会话绑定的工作区绝对路径
   workspacePath: text("workspace_path").notNull(),
   // 本会话的工具审批模式
-  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("tiered"),
+  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("normal"),
   // 冻结系统提示词的摘要
   systemPromptHash: text("system_prompt_hash"),
   // 完整上下文压缩次数

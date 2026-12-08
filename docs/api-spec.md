@@ -55,7 +55,7 @@
 {
   "title": "可选标题",
   "workspacePath": "可选本机任意可读目录路径（支持 ~ 展开），默认使用 DEFAULT_WORKSPACE_PATH",
-  "permissionMode": "tiered",
+  "permissionMode": "normal",
   "source": "web"
 }
 ```
@@ -71,7 +71,11 @@
 
 ### `PATCH /api/sessions/:id`
 更新会话标题或权限模式。
-- 请求体：`{ "title"?: string, "permissionMode"?: "tiered" | "full_access" }`
+- 请求体：`{ "title"?: string, "permissionMode"?: "ask" | "plan" | "normal" | "full_access" }`
+  - `ask`（询问模式）：仅允许只读与查询工具，不修改文件或执行改动操作。
+  - `plan`（计划模式）：允许只读工具与计划待办输出，仅制定方案不修改文件。
+  - `normal`（正常模式，默认）：只读工具自动执行，副作用工具挂起审批询问用户。
+  - `full_access`（完全访问模式）：工作区内全部工具免审批直接执行。
 - 响应（200）：返回更新后的 `SessionDTO`。
 
 ### `DELETE /api/sessions/:id`
@@ -88,7 +92,7 @@ interface SessionDTO {
   source: "web" | "cron" | "subagent" | "eval";
   title: string;
   workspacePath: string;
-  permissionMode: "tiered" | "full_access";
+  permissionMode: "ask" | "plan" | "normal" | "full_access";
   systemPromptHash: string | null;
   compressionCount: number;
   compressionCooldownUntil: string | null;
@@ -201,7 +205,7 @@ interface MessageDTO {
 }
 ```
 当 `enableFullAccess: true` 且 `decision === "approved"` 时，同时把对应会话更新为 `permissionMode: "full_access"`。
-- 响应（200）：`{ "approval": ToolApprovalDTO, "permissionMode": "tiered" | "full_access" }`
+- 响应（200）：`{ "approval": ToolApprovalDTO, "permissionMode": "ask" | "plan" | "normal" | "full_access" }`
 - 审批等待超时或所属对话连接断开后，决议接口返回 HTTP 408 和 `APPROVAL_EXPIRED`。已决议的审批返回 HTTP 409 和 `CONFLICT`。
 
 ```ts

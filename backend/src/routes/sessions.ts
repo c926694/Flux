@@ -14,7 +14,7 @@ import { browseWorkspace, workspaceRoot } from "./workspace.js";
 const id = z.string().min(1).max(64).refine((value) => !value.includes("\0"));
 export const sessionParams = z.object({ id });
 const source = z.enum(["web", "cron", "subagent", "eval"]);
-const permissionMode = z.enum(["tiered", "full_access"]);
+const permissionMode = z.enum(["ask", "plan", "normal", "full_access"]);
 const title = z.string().trim().max(128).refine((value) => !value.includes("\0"));
 const flag = z.enum(["true", "false"]).transform((value) => value === "true").default(true);
 const { checkpointAfterSeq: _checkpointAfterSeq, toolCallsJson, ...messageColumns } = getTableColumns(messages);
@@ -48,7 +48,7 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
     schema: { body: z.object({
       title: title.default(""),
       workspacePath: z.string().trim().min(1).max(4096).refine((value) => !value.includes("\0")).optional(),
-      permissionMode: permissionMode.default("tiered"),
+      permissionMode: permissionMode.default("normal"),
       source: source.default("web"),
     }) },
   }, async ({ body }, reply) => {

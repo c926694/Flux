@@ -20,6 +20,7 @@ import { api } from "../api/client";
 import type { PermissionMode } from "../api/types";
 import { useTheme } from "../theme";
 import { DirectoryField } from "./DirectoryPickerModal";
+import { getSessionModeMeta, SessionModeGrid } from "./SessionModeSelector";
 
 interface AppShellProps {
   children: ReactNode;
@@ -43,7 +44,7 @@ export function AppShell({ children }: AppShellProps) {
   const [sourceFilter, setSourceFilter] = useState<"all" | "web" | "cron">("all");
   const [showNewModal, setShowNewModal] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
-  const [newPermission, setNewPermission] = useState<PermissionMode>("tiered");
+  const [newPermission, setNewPermission] = useState<PermissionMode>("normal");
 
   const activeSessionId = location.pathname === "/" ? searchParams.get("session") : null;
 
@@ -297,7 +298,7 @@ export function AppShell({ children }: AppShellProps) {
                         >
                           <span>{s.source}</span>
                           <span>·</span>
-                          <span>{s.permissionMode === "full_access" ? "全权" : "审批"}</span>
+                          <span>{getSessionModeMeta(s.permissionMode).shortLabel}</span>
                         </div>
                       </div>
                       <button
@@ -413,45 +414,9 @@ export function AppShell({ children }: AppShellProps) {
 
               <div>
                 <label className="mb-1.5 block font-medium" style={{ color: "var(--text-secondary)" }}>
-                  权限模式
+                  会话模式
                 </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(
-                    [
-                      {
-                        id: "tiered" as const,
-                        title: "分级审批",
-                        desc: "只读自动放行，写入需确认",
-                      },
-                      {
-                        id: "full_access" as const,
-                        title: "完全访问",
-                        desc: "工作区内工具免确认执行",
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const active = newPermission === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setNewPermission(opt.id)}
-                        className="rounded-lg border p-2.5 text-left transition-colors"
-                        style={{
-                          backgroundColor: active ? "var(--bg-subtle)" : "var(--bg-surface)",
-                          borderColor: active ? "var(--text-primary)" : "var(--border-default)",
-                        }}
-                      >
-                        <div className="font-medium" style={{ color: "var(--text-primary)" }}>
-                          {opt.title}
-                        </div>
-                        <div className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          {opt.desc}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                <SessionModeGrid value={newPermission} onChange={setNewPermission} />
               </div>
             </div>
 

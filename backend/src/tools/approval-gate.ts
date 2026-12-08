@@ -39,6 +39,7 @@ export class ApprovalGate {
       .where(eq(sessions.id, context.session.id));
     if (!session) throw new ApiError(404, "NOT_FOUND", "会话不存在");
     if (session.permissionMode === "full_access") return { allowed: true };
+    if (session.permissionMode !== "normal") throw new ApiError(403, "FORBIDDEN", "当前会话模式禁止执行修改操作");
     const id = `approval_${randomUUID()}`;
     const [pending] = await this.db.insert(toolApprovals).values({ id, sessionId: context.session.id, turnId: context.turnId,
       toolCallId: context.toolCallId, toolName, argumentsJson, riskLevel }).returning();
@@ -70,6 +71,10 @@ export class ApprovalGate {
       const waiting = this.#waiting.get(id);
       if (approval.status === "expired" || (approval.status === "pending" && (!waiting || waiting.signal.aborted))) {
         throw new ApiError(408, "APPROVAL_EXPIRED", "审批已过期");
+      }
+      if (approval.status === "pending" && input.decision === "approved"
+        && (session.permissionMode === "ask" || session.permissionMode === "plan")) {
+        throw new ApiError(403, "FORBIDDEN", "当前会话模式禁止批准修改操作");
       }
       const [updated] = tx.update(toolApprovals).set({ status: input.decision, decisionNote: input.note,
         resolvedAt: new Date() }).where(and(eq(toolApprovals.id, id), eq(toolApprovals.status, "pending"))).returning().all();

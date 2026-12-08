@@ -29,7 +29,7 @@ CREATE TABLE sessions (
     -- 会话绑定的工作区绝对路径
     workspace_path text NOT NULL,
     -- 本会话的工具审批模式
-    permission_mode text NOT NULL DEFAULT 'tiered',
+    permission_mode text NOT NULL DEFAULT 'normal',
     -- 冻结系统提示词的摘要
     system_prompt_hash text,
     -- 完整上下文压缩次数

@@ -114,9 +114,10 @@ test("Unicode 字符限额、容错替换、候选及批量事务", async () => 
   expect(blocked.statusCode, blocked.body).toBe(422);
 });
 
-test("分段过滤记忆围栏并擦除模型复述的裸密钥", () => {
+test("分段过滤记忆和模式围栏并擦除模型复述的裸密钥", () => {
   const scrubber = new StreamingContextScrubber();
-  const fragments = ["正文", "<mem", "ory-context>内部", "</memory-", "context>尾", "<"];
+  const fragments = ["正文", "<ses", "sion-mode>指令", "<mem", "ory-context>内部",
+    "</memory-", "context></SESSION-", "MODE>尾", "<"];
   expect(fragments.map((part) => scrubber.push(part)).join("") + scrubber.finish()).toBe("正文尾<");
   const source = "token=abcdefghijklmnopqrstuvwxyz";
   const learned = learnSecrets(source);
@@ -378,7 +379,7 @@ test("客户端取消后审批过期，拒绝后续批准", async () => {
   await expect(lateApproval)
     .rejects.toMatchObject({ code: "APPROVAL_EXPIRED" });
   expect(await pending).toMatchObject({ allowed: false, status: "expired" });
-  expect((await app.inject("/api/sessions/" + row.id)).json().permissionMode).toBe("tiered");
+  expect((await app.inject("/api/sessions/" + row.id)).json().permissionMode).toBe("normal");
 });
 
 test("拒绝审批会保存说明，另一次等待超时后自动过期", async () => {
@@ -395,7 +396,7 @@ test("拒绝审批会保存说明，另一次等待超时后自动过期", async
   const rejected = await gate.resolve(id, config.DEFAULT_USER_ID, {
     decision: "rejected", note: "需要保留原记录", enableFullAccess: true,
   });
-  expect(rejected).toMatchObject({ approval: { status: "rejected", decisionNote: "需要保留原记录" }, permissionMode: "tiered" });
+  expect(rejected).toMatchObject({ approval: { status: "rejected", decisionNote: "需要保留原记录" }, permissionMode: "normal" });
   expect(await pending).toMatchObject({ allowed: false, status: "rejected", note: "需要保留原记录" });
   await expect(gate.resolve(id, config.DEFAULT_USER_ID, { decision: "approved", enableFullAccess: true }))
     .rejects.toMatchObject({ code: "CONFLICT" });
@@ -491,7 +492,7 @@ test("技能 HTTP 写入、索引与读取", async () => {
   expect((await app.inject({ method: "DELETE", url: "/api/skills/read-notes" })).statusCode).toBe(200);
 });
 
-test("定时对话按当次配置限制工具，交互追聊仍请求人工审批", async () => {
+test("四种会话模式和定时权限控制工具公开与实际执行", async () => {
   const row = await session("cron");
   const model = new ModelClient(config);
   const approvals = new ApprovalGate(db);
@@ -514,12 +515,23 @@ test("定时对话按当次配置限制工具，交互追聊仍请求人工审�
   const readOnly = { ...context, scheduled: { allowSideEffects: false } };
   const writable = { ...context, scheduled: { allowSideEffects: true } };
   const names = (ctx: ToolContext) => registry.definitions(ctx).flatMap((tool) => tool.type === "function" ? [tool.function.name] : []);
+  const ask = { ...context, session: { ...row, permissionMode: "ask" as const } };
+  const plan = { ...context, session: { ...row, permissionMode: "plan" as const } };
+  expect(names(ask).sort()).toEqual(names(readOnly).filter((name) => name !== "todo_list").sort());
+  expect(names(plan).sort()).toEqual(names(readOnly).sort());
   expect(names(readOnly).sort()).toEqual(["list_dir", "memory_search", "read_file", "search_files", "session_search",
     "skill_view", "todo_list", "web_fetch", "web_search"]);
   expect(names(writable)).toEqual(expect.arrayContaining(["write_file", "patch_file", "delete_file", "terminal"]));
   expect(names(writable)).not.toContain("cronjob_manage");
   expect(names(context)).toContain("cronjob_manage");
   const write = { id: "write", name: "write_file", arguments: JSON.stringify({ path: "cron-rights.txt", content: "定时运行" }) };
+  for (const mode of [ask, plan]) {
+    expect(() => registry.prepare(write, mode)).toThrow(expect.objectContaining({ statusCode: 403, code: "FORBIDDEN" }));
+    expect(await registry.prepare({ id: "list", name: "list_dir", arguments: "{}" }, mode).execute()).toMatchObject({ status: "succeeded" });
+  }
+  const todo = { id: "todo", name: "todo_list", arguments: '{"todos":[{"itemKey":"plan","content":"核对项目资料"}]}' };
+  expect(() => registry.prepare(todo, ask)).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
+  expect(await registry.prepare(todo, plan).execute()).toMatchObject({ status: "succeeded" });
   expect(() => registry.prepare(write, readOnly)).toThrow(expect.objectContaining({ code: "TOOL_UNAVAILABLE" }));
   expect(() => registry.prepare({ id: "todo", name: "todo_list",
     arguments: '{"todos":[{"itemKey":"task","content":"写入"}]}' }, readOnly)).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
@@ -530,7 +542,41 @@ test("定时对话按当次配置限制工具，交互追聊仍请求人工审�
   await approvals.resolve(await decision.promise, row.userId, { decision: "rejected", enableFullAccess: false });
   expect(await followup).toMatchObject({ status: "rejected" });
   expect(await readFile(join(workspace, "cron-rights.txt"), "utf8")).toBe("定时运行");
+  db.update(sessions).set({ permissionMode: "full_access" }).where(eq(sessions.id, row.id)).run();
+  const full = { ...context, session: { ...row, permissionMode: "full_access" as const } };
+  expect(names(full)).toEqual(names(context));
+  expect(await registry.prepare(write, full).execute()).toMatchObject({ status: "succeeded" });
+  expect(await approvals.list(row.id)).toHaveLength(1);
 });
+
+test("询问和计划模式仅在当轮模型请求附加指令", async () => {
+  const row = await session();
+  const url = "/api/sessions/" + row.id;
+  for (const permissionMode of ["ask", "plan", "normal", "full_access"]) {
+    expect((await app.inject({ method: "PATCH", url, payload: { permissionMode } })).statusCode).toBe(200);
+    const content = "请仅回复收到。编号 " + randomUUID();
+    const reply = await fetch(origin + url + "/turns", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content }), signal: AbortSignal.timeout(20_000) });
+    const body = await reply.text();
+    expect(reply.status, body).toBe(200);
+    expect(body).toContain('"exitReason":"completed"');
+    const turnId = db.select().from(messages).where(eq(messages.sessionId, row.id)).all().find((item) => item.content === content)?.turnId;
+    expect(turnId).toBeTruthy();
+    const trace = (await app.inject("/api/traces/" + turnId)).json();
+    const requested = trace.events.find((event: { kind: string }) => event.kind === "model_request").payload;
+    expect(requested.systemPromptHash).toBe(row.systemPromptHash);
+    const sent = requested.messages.filter((item: { role: string }) => item.role === "user").at(-1).content;
+    if (permissionMode === "ask" || permissionMode === "plan") {
+      expect(sent).toContain("<session-mode>" + permissionMode + ":");
+      expect(sent).toContain("</session-mode>\n\n" + content);
+    } else {
+      expect(sent).not.toContain("<session-mode>");
+      expect(sent).toContain(content);
+    }
+    const stored = (await app.inject(url + "/messages")).json().messages.filter((item: { role: string }) => item.role === "user");
+    expect(stored.at(-1).content).toBe(content);
+  }
+}, 85_000);
 
 test("定时对话复用绑定会话，删除后按任务目录重建", async () => {
   const anchor = new Date("2025-01-01T00:00:00Z");
@@ -546,7 +592,7 @@ test("定时对话复用绑定会话，删除后按任务目录重建", async ()
   created.push(job.sessionId);
   expect(job).toMatchObject({ workspacePath: workspace, allowSideEffects: false });
   expect((await app.inject("/api/sessions/" + job.sessionId)).json()).toMatchObject({
-    source: "cron", title: "每周目录检查", workspacePath: workspace, permissionMode: "tiered",
+    source: "cron", title: "每周目录检查", workspacePath: workspace, permissionMode: "normal",
   });
   for (let attempt = 0; attempt < 2; attempt++) {
     const response = await app.inject({ method: "POST", url: "/api/cron/jobs/" + job.id + "/run" });

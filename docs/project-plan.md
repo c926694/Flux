@@ -177,7 +177,7 @@ sequenceDiagram
 | `source` | `varchar(24)` | 来源标识：`web`、`cron`、`subagent`、`eval`，检索时用于降权或过滤 |
 | `title` | `varchar(128)` | 首轮对话后由辅助模型异步生成的简短会话标题 |
 | `workspace_path` | `varchar(512)` | 当前会话绑定的受控工作区目录路径 |
-| `permission_mode` | `varchar(24)` | 权限模式：`tiered`（默认分级审批）或 `full_access`（会话级完全访问免审批） |
+| `permission_mode` | `text` | 会话模式：`ask`（询问模式）、`plan`（计划模式）、`normal`（默认正常模式，高风险工具审批）或 `full_access`（完全访问免审批） |
 | `system_prompt_hash` | `varchar(64)` | 指向 `system_prompts.hash` 的逻辑外键，标志当前冻结前缀 |
 | `compression_count` | `integer` | 累计触发完整上下文压缩的次数 |
 | `compression_cooldown_until` | `timestamptz` | 摘要失败后的自动压缩冷却截止时间 |
@@ -341,7 +341,7 @@ sequenceDiagram
 - **分级审批网关（`approval-gate.ts`）**：
   - **自动放行（只读类）**：`read_file`、`search_files`、`list_dir`、`todo_list`、`session_search`、`skill_view`、`memory_search`、`web_search`、`web_fetch`。
   - **暂停待审批（副作用类）**：`write_file`、`patch_file`、`delete_file`、`terminal`（受控操作）、`cronjob_manage`（写动作）、`skill_manage`。
-  - 当会话 `permission_mode === "tiered"` 时，命中副作用工具立即创建 `tool_approvals` 挂起记录，通过 SSE 推送审批卡片并阻塞等待 `Promise` 决议（用户可点击批准、拒绝附理由、或一键切换本会话为 `full_access` 免确认模式）；客户端断开或超过审批等待上限自动转为 `expired` 并以结构化拒绝结果回传模型。
+  - 当会话 `permission_mode === "normal"` 时，命中副作用工具立即创建 `tool_approvals` 挂起记录，通过 SSE 推送审批卡片并阻塞等待 `Promise` 决议（用户可点击批准、拒绝附理由、或一键切换本会话为 `full_access` 免确认模式）；`ask` 询问模式仅开放只读查询类工具，`plan` 计划模式仅开放只读查询类工具与 `todo_list`；客户端断开或超过审批等待上限自动转为 `expired` 并以结构化拒绝结果回传模型。
 
 ### 5.5 模块五：双后端执行环境与容器沙箱（`backend/src/tools/env/`）
 - **统一接口 `ExecutionEnvironment`**：定义 `initialize()`、`execute(command, opts)`、`cleanup()`。

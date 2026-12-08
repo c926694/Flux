@@ -9,8 +9,6 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pencil,
-  Shield,
-  ShieldCheck,
   Square,
   X,
 } from "lucide-react";
@@ -29,6 +27,7 @@ import {
 } from "../components/ContextCheckpointCard";
 import { InspectorPanel } from "../components/InspectorPanel";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { getSessionModeMeta, SessionModeMenu } from "../components/SessionModeSelector";
 import { ToolCallCard, type ToolCallDisplay } from "../components/ToolCallCard";
 
 interface LiveTurnState {
@@ -198,7 +197,7 @@ export function ChatWorkspace() {
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
       const created = await createSessionMutation.mutateAsync({
-        permissionMode: "tiered",
+        permissionMode: "normal",
         source: "web",
       });
       targetSessionId = created.id;
@@ -508,42 +507,18 @@ export function ChatWorkspace() {
             )}
 
             {activeSession && (
-              <button
-                type="button"
-                onClick={() =>
+              <SessionModeMenu
+                value={activeSession.permissionMode}
+                disabled={togglePermissionMutation.isPending}
+                align="right"
+                direction="down"
+                onChange={(permissionMode) =>
                   togglePermissionMutation.mutate({
                     id: activeSession.id,
-                    permissionMode:
-                      activeSession.permissionMode === "tiered" ? "full_access" : "tiered",
+                    permissionMode,
                   })
                 }
-                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium"
-                style={
-                  activeSession.permissionMode === "full_access"
-                    ? {
-                        backgroundColor: "var(--warning-soft)",
-                        borderColor: "var(--warning-border)",
-                        color: "var(--warning)",
-                      }
-                    : {
-                        backgroundColor: "var(--bg-surface)",
-                        borderColor: "var(--border-default)",
-                        color: "var(--text-secondary)",
-                      }
-                }
-              >
-                {activeSession.permissionMode === "full_access" ? (
-                  <>
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                    完全访问
-                  </>
-                ) : (
-                  <>
-                    <Shield className="h-3.5 w-3.5 shrink-0" />
-                    分级审批
-                  </>
-                )}
-              </button>
+              />
             )}
 
             <button
@@ -833,7 +808,7 @@ export function ChatWorkspace() {
                     void handleSend();
                   }
                 }}
-                placeholder="输入指令或任务..."
+                placeholder={getSessionModeMeta(activeSession?.permissionMode).placeholder}
                 className="max-h-44 w-full resize-none bg-transparent text-[14px] leading-relaxed focus:outline-none"
                 style={{ color: "var(--text-primary)" }}
               />
@@ -842,7 +817,22 @@ export function ChatWorkspace() {
                 className="mt-2 flex items-center justify-between gap-2 border-t pt-2"
                 style={{ borderColor: "var(--border-subtle)" }}
               >
-                <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <div className="flex items-center gap-2.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {activeSession && (
+                    <SessionModeMenu
+                      value={activeSession.permissionMode}
+                      disabled={togglePermissionMutation.isPending}
+                      align="left"
+                      direction="up"
+                      compact
+                      onChange={(permissionMode) =>
+                        togglePermissionMutation.mutate({
+                          id: activeSession.id,
+                          permissionMode,
+                        })
+                      }
+                    />
+                  )}
                   <label className="flex items-center gap-1.5">
                     <span>步数上限</span>
                     <select

@@ -5,15 +5,18 @@ import type SQLite from "better-sqlite3";
 import { loadConfig } from "../config.js";
 import { createDatabase } from "./client.js";
 
-const migration = new URL("../../src/db/migrations/0001_init.sql", import.meta.url);
+const migrations = ["0001_init.sql", "0002_session_modes.sql"];
 
 export function migrate(client: SQLite.Database): void {
   client.transaction(() => {
     const version = client.pragma("user_version", { simple: true });
-    if (version === 1) return;
-    if (version !== 0) throw new Error("无法识别 SQLite 数据库版本");
-    client.exec(readFileSync(migration, "utf8"));
-    client.pragma("user_version = 1");
+    if (typeof version !== "number" || version < 0 || version > migrations.length) {
+      throw new Error("无法识别 SQLite 数据库版本");
+    }
+    for (const name of migrations.slice(version)) {
+      client.exec(readFileSync(new URL("../../src/db/migrations/" + name, import.meta.url), "utf8"));
+    }
+    if (version < migrations.length) client.pragma(`user_version = ${migrations.length}`);
   }).immediate();
 }
 

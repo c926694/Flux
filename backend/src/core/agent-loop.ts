@@ -83,6 +83,10 @@ type TurnState = {
 };
 
 const closingInstruction = "工具调用预算已用尽。请依据已有的观察给出最终回复，并明确剩余工作或无法确认的结论。";
+const modeInstructions = {
+  ask: "当前处于询问模式。仅查阅资料并回答用户问题，禁止修改文件或执行改动操作。",
+  plan: "当前处于计划模式。查阅必要资料并列出清晰、可执行的步骤，可使用 todo_list 记录计划。禁止修改文件或执行计划。",
+};
 
 export class ConversationLoop {
   constructor(private readonly deps: Dependencies) {}
@@ -117,7 +121,8 @@ export class ConversationLoop {
       iterationsUsed: budget.used, graceCallUsed: state.graceCallUsed,
     });
     await trace.flush();
-    if ((exitReason === "completed" || exitReason === "budget_exhausted") && state.answer) {
+    const mode = context.scheduled ? undefined : session.permissionMode;
+    if (mode !== "ask" && mode !== "plan" && (exitReason === "completed" || exitReason === "budget_exhausted") && state.answer) {
       this.deps.memoryManager?.syncAll?.(context, state.answer);
     }
     emit("turn_done", {
@@ -153,7 +158,11 @@ export class ConversationLoop {
       context.emit("memory_recalled", { turnId: context.turnId, count: recall.items.length, items: recall.items });
     }
 
-    const content = recall?.content ? `<memory-context>\n${recall.content}\n</memory-context>\n\n${context.userText}` : context.userText;
+    const mode = context.scheduled ? undefined : context.session.permissionMode;
+    const sections = [];
+    if (mode === "ask" || mode === "plan") sections.push(`<session-mode>${mode}: ${modeInstructions[mode]}</session-mode>`);
+    if (recall?.content) sections.push(`<memory-context>\n${recall.content}\n</memory-context>`);
+    const content = [...sections, context.userText].join("\n\n");
     return [...history.map(toModelMessage), { role: "user", content } satisfies ChatCompletionMessageParam];
   }
 

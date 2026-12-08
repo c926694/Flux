@@ -38,15 +38,17 @@ export class ToolRegistry implements ToolRegistryPort {
       } });
   }
 
-  definitions(context: Pick<ToolContext, "scheduled">) {
-    return [...this.#tools].filter(([name, tool]) => this.allowed(name, tool, context))
+  definitions(context: Pick<ToolContext, "scheduled" | "session">) {
+    return [...this.#tools].filter(([name, tool]) => !this.denial(name, tool, context))
       .map(([, tool]) => tool.definition);
   }
   isReadOnly(name: string) { return this.#tools.get(name)?.readOnly === true; }
 
   prepare(call: ToolCall, context: ToolContext) {
     const tool = this.#tools.get(call.name);
-    if (!tool || !this.allowed(call.name, tool, context)) throw new ApiError(400, "TOOL_UNAVAILABLE", "当前会话无法使用该工具");
+    if (!tool) throw new ApiError(400, "TOOL_UNAVAILABLE", "当前会话无法使用该工具");
+    const denial = this.denial(call.name, tool, context);
+    if (denial) throw denial;
     let raw: unknown;
     try { raw = JSON.parse(call.arguments || "{}"); }
     catch { throw new ApiError(400, "VALIDATION_ERROR", "工具参数必须是 JSON"); }
@@ -66,9 +68,17 @@ export class ToolRegistry implements ToolRegistryPort {
   }
 
   // 无人值守权限跟随当次运行。交互式追聊沿用会话审批设置。
-  private allowed(name: string, tool: Tool, { scheduled }: Pick<ToolContext, "scheduled">) {
-    return !scheduled || tool.readOnly || name === "todo_list"
-      || (scheduled.allowSideEffects && ["write_file", "patch_file", "delete_file", "terminal"].includes(name));
+  private denial(name: string, tool: Tool, { scheduled, session }: Pick<ToolContext, "scheduled" | "session">) {
+    if (tool.readOnly) return;
+    if (scheduled) {
+      if (name === "todo_list" || (scheduled.allowSideEffects
+        && ["write_file", "patch_file", "delete_file", "terminal"].includes(name))) return;
+      return new ApiError(400, "TOOL_UNAVAILABLE", "当前会话无法使用该工具");
+    }
+    if (session.permissionMode === "ask") return new ApiError(403, "FORBIDDEN", "当前处于询问模式，禁止执行修改操作");
+    if (session.permissionMode === "plan" && name !== "todo_list") {
+      return new ApiError(403, "FORBIDDEN", "当前处于计划模式，仅制定计划，禁止执行修改操作");
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 // 与 flux/docs/api-spec.md 对应的前端类型定义
 
 export type SessionSource = "web" | "cron" | "subagent" | "eval";
-export type PermissionMode = "tiered" | "full_access";
+export type PermissionMode = "ask" | "plan" | "normal" | "full_access";
 export type RiskLevel = "safe" | "medium" | "high";
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 export type ExitReason = "completed" | "budget_exhausted" | "cancelled" | "failed";
