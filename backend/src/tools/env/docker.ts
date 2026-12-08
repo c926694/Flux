@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import { PassThrough } from "node:stream";
 import Docker from "dockerode";
@@ -13,12 +12,9 @@ export class DockerEnvironment extends LocalEnvironment {
 
   override async initialize(signal?: AbortSignal) {
     await super.initialize(signal);
-    const name = `flux-session-${randomUUID()}`;
-    // 创建请求取消时可能收不到容器 ID，仍可通过预设名称清理。
-    this.#container = this.docker.getContainer(name);
     try {
+      // Docker 可能在客户端取消创建请求后继续创建容器。等待返回 ID，才能清理该容器。
       this.#container = await this.docker.createContainer({
-        name, abortSignal: signal,
         Image: this.image, Cmd: ["sleep", "infinity"], User: "65534:65534", WorkingDir: "/workspace",
         Labels: { "flux.sandbox": "milestone2", "flux.session": this.sessionId, "flux.scope": this.scope },
         NetworkDisabled: true,
@@ -26,6 +22,7 @@ export class DockerEnvironment extends LocalEnvironment {
           SecurityOpt: ["no-new-privileges:true"], Memory: 256 * 1024 * 1024, NanoCpus: 500_000_000, PidsLimit: 32,
           Mounts: [{ Type: "bind", Source: this.hostWorkspace, Target: "/workspace", ReadOnly: true }] },
       });
+      signal?.throwIfAborted();
       await this.#container.start({ abortSignal: signal });
       signal?.throwIfAborted();
     } catch (error) {
