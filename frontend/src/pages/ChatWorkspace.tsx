@@ -60,7 +60,9 @@ export function ChatWorkspace() {
   const activeSessionId = searchParams.get("session");
 
   const [sourceFilter, setSourceFilter] = useState<"all" | "web" | "cron">("all");
-  const [showInspector, setShowInspector] = useState(true);
+  const [showInspector, setShowInspector] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1180 : true,
+  );
   const [showNewModal, setShowNewModal] = useState(false);
   const [showPromptModal, setShowPromptModal] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
@@ -542,15 +544,15 @@ export function ChatWorkspace() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {activeSession?.systemPromptHash && (
               <button
                 type="button"
                 onClick={() => setShowPromptModal(true)}
                 title="查看当前会话冻结的 System Prompt"
-                className="flex items-center gap-1 rounded-md border border-[#232b3e] bg-[#141926] px-2 py-1 font-mono text-[11px] text-zinc-400 hover:border-sky-500/40 hover:text-sky-300"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[#232b3e] bg-[#141926] px-2 py-1 font-mono text-[11px] text-zinc-400 hover:border-sky-500/40 hover:text-sky-300"
               >
-                <Hash className="h-3 w-3 text-sky-400" />
+                <Hash className="h-3 w-3 shrink-0 text-sky-400" />
                 {activeSession.systemPromptHash.slice(0, 8)}
               </button>
             )}
@@ -566,7 +568,7 @@ export function ChatWorkspace() {
                   })
                 }
                 className={[
-                  "flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                  "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
                   activeSession.permissionMode === "full_access"
                     ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
                     : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",

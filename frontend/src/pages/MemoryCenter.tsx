@@ -521,7 +521,7 @@ export function MemoryCenter() {
 
           {/* Layer 4 Skills 技能库视图 */}
           {tab === "skills" && (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               <div className="rounded-xl border border-[#22293b] bg-[#111520] p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-xs font-semibold text-zinc-200">
@@ -571,7 +571,7 @@ export function MemoryCenter() {
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#22293b] bg-[#111520] p-4 lg:col-span-2">
+              <div className="rounded-xl border border-[#22293b] bg-[#111520] p-4 md:col-span-2">
                 {selectedSkill || isCreatingSkill ? (
                   <div className="space-y-3 text-xs">
                     <div className="flex items-center justify-between">
