@@ -7,9 +7,9 @@ import { resolveProjectPath, type Config } from "../config.js";
 import type { ActiveTurns } from "../core/active-turns.js";
 import type { SystemPromptBuilder } from "../context/prompt-builder.js";
 import type { Database } from "../db/client.js";
-import { cronRuns, externalMemories, memoryEntries, messages, prunedToolArchives, sessions, todos, toolApprovals, traceEvents } from "../db/schema.js";
+import { externalMemories, memoryEntries, messages, prunedToolArchives, sessions, todos, toolApprovals, traceEvents } from "../db/schema.js";
 import { ApiError } from "../errors.js";
-import { browseWorkspace, scopedWorkspace } from "./workspace.js";
+import { browseWorkspace, workspaceRoot } from "./workspace.js";
 
 const id = z.string().min(1).max(64).refine((value) => !value.includes("\0"));
 export const sessionParams = z.object({ id });
@@ -17,7 +17,7 @@ const source = z.enum(["web", "cron", "subagent", "eval"]);
 const permissionMode = z.enum(["tiered", "full_access"]);
 const title = z.string().trim().max(128).refine((value) => !value.includes("\0"));
 const flag = z.enum(["true", "false"]).transform((value) => value === "true").default(true);
-const { searchTsv: _searchTsv, checkpointAfterSeq: _checkpointAfterSeq, toolCallsJson, ...messageColumns } = getTableColumns(messages);
+const { checkpointAfterSeq: _checkpointAfterSeq, toolCallsJson, ...messageColumns } = getTableColumns(messages);
 
 type Session = typeof sessions.$inferSelect;
 
@@ -47,14 +47,12 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
   routes.post("/api/sessions", {
     schema: { body: z.object({
       title: title.default(""),
-      workspacePath: z.string().trim().min(1).max(512).refine((value) => !value.includes("\0")).optional(),
+      workspacePath: z.string().trim().min(1).max(4096).refine((value) => !value.includes("\0")).optional(),
       permissionMode: permissionMode.default("tiered"),
       source: source.default("web"),
     }) },
   }, async ({ body }, reply) => {
-    const path = await scopedWorkspace(body.workspacePath ? resolveProjectPath(body.workspacePath) : config.DEFAULT_WORKSPACE_PATH,
-      config.WORKSPACE_ACCESS_ROOT);
-    if (Array.from(path).length > 512) throw new ApiError(400, "VALIDATION_ERROR", "工作区路径超过 512 字符");
+    const path = await workspaceRoot(body.workspacePath ? resolveProjectPath(body.workspacePath) : config.DEFAULT_WORKSPACE_PATH);
     const id = `sess_${randomUUID()}`;
     const createdAt = new Date();
     const scope = { id, userId, lineageRootId: id, workspacePath: path, createdAt };
@@ -139,7 +137,6 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
     }) },
   }, async ({ params, query }) => {
     const session = await requireSession(db, params.id, userId);
-    await scopedWorkspace(session.workspacePath, config.WORKSPACE_ACCESS_ROOT);
     return browseWorkspace(session.workspacePath, query.path, query.mode);
   });
 
@@ -153,21 +150,20 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
 
 // 清除会话拥有的记录，同时保留只引用来源会话的记忆和定时任务记录。
 async function deleteSession(db: Database, id: string, userId: string) {
-  await db.transaction(async (tx) => {
-    const [child] = await tx.select({ id: sessions.id }).from(sessions).where(and(
+  await db.transaction((tx) => {
+    const [child] = tx.select({ id: sessions.id }).from(sessions).where(and(
       eq(sessions.userId, userId), ne(sessions.id, id), or(eq(sessions.lineageRootId, id), eq(sessions.parentSessionId, id)),
-    )).limit(1);
+    )).limit(1).all();
     if (child) throw new ApiError(409, "CONFLICT", "会话仍有血缘分支");
-    const [row] = await tx.delete(sessions).where(and(eq(sessions.id, id), eq(sessions.userId, userId)))
-      .returning({ id: sessions.id });
+    const [row] = tx.delete(sessions).where(and(eq(sessions.id, id), eq(sessions.userId, userId)))
+      .returning({ id: sessions.id }).all();
     if (!row) throw new ApiError(404, "NOT_FOUND", "会话不存在");
-    await tx.delete(messages).where(eq(messages.sessionId, id));
-    await tx.delete(prunedToolArchives).where(eq(prunedToolArchives.sessionId, id));
-    await tx.delete(todos).where(eq(todos.sessionId, id));
-    await tx.delete(toolApprovals).where(eq(toolApprovals.sessionId, id));
-    await tx.delete(traceEvents).where(eq(traceEvents.sessionId, id));
-    await tx.update(memoryEntries).set({ sourceSessionId: null }).where(eq(memoryEntries.sourceSessionId, id));
-    await tx.update(externalMemories).set({ sessionId: null }).where(eq(externalMemories.sessionId, id));
-    await tx.update(cronRuns).set({ sessionId: null }).where(eq(cronRuns.sessionId, id));
+    tx.delete(messages).where(eq(messages.sessionId, id)).run();
+    tx.delete(prunedToolArchives).where(eq(prunedToolArchives.sessionId, id)).run();
+    tx.delete(todos).where(eq(todos.sessionId, id)).run();
+    tx.delete(toolApprovals).where(eq(toolApprovals.sessionId, id)).run();
+    tx.delete(traceEvents).where(eq(traceEvents.sessionId, id)).run();
+    tx.update(memoryEntries).set({ sourceSessionId: null }).where(eq(memoryEntries.sourceSessionId, id)).run();
+    tx.update(externalMemories).set({ sessionId: null }).where(eq(externalMemories.sessionId, id)).run();
   });
 }

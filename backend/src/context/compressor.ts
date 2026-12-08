@@ -138,13 +138,13 @@ export class ConversationCompressor {
     if (after >= measure(items)) return items;
     const count = context.session.compressionCount + 1;
 
-    await this.db.transaction(async (tx) => {
-      await tx.update(messages).set({ isCompacted: true }).where(and(eq(messages.sessionId, context.session.id),
-        inArray(messages.id, compacted.map((row) => row.id))));
-      await tx.insert(messages).values({ id: checkpointId, sessionId: context.session.id, turnId: context.turnId,
-        seq: next, ...checkpoint, isCheckpoint: true, checkpointAfterSeq: last.seq });
-      await tx.update(sessions).set({ compressionCount: count, compressionCooldownUntil: null, systemPromptHash: null })
-        .where(eq(sessions.id, context.session.id));
+    await this.db.transaction((tx) => {
+      tx.update(messages).set({ isCompacted: true }).where(and(eq(messages.sessionId, context.session.id),
+        inArray(messages.id, compacted.map((row) => row.id)))).run();
+      tx.insert(messages).values({ id: checkpointId, sessionId: context.session.id, turnId: context.turnId,
+        seq: next, ...checkpoint, isCheckpoint: true, checkpointAfterSeq: last.seq }).run();
+      tx.update(sessions).set({ compressionCount: count, compressionCooldownUntil: null, systemPromptHash: null })
+        .where(eq(sessions.id, context.session.id)).run();
     });
     context.session.compressionCount = count;
     context.session.compressionCooldownUntil = null;

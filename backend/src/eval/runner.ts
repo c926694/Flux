@@ -91,7 +91,7 @@ export class EvalRunner {
       .where(and(eq(sessions.id, id), eq(sessions.userId, this.userId)));
     if (!session) throw new ApiError(404, "NOT_FOUND", "会话不存在");
     const limit = 80;
-    const rows = await this.db.select({ role: messages.role, content: sql<string>`left(${messages.content}, 800)`,
+    const rows = await this.db.select({ role: messages.role, content: sql<string>`substr(${messages.content}, 1, 800)`,
       toolCallsJson: messages.toolCallsJson, toolCallId: messages.toolCallId })
       .from(messages).where(and(eq(messages.sessionId, id), eq(messages.isCheckpoint, false))).orderBy(asc(messages.seq)).limit(limit + 1);
     if (!rows.length) throw new ApiError(409, "CONFLICT", "当前会话没有可评测的历史消息");
@@ -102,7 +102,7 @@ export class EvalRunner {
   private async availableCount() {
     const ids = await this.db.select({ id: sessions.id }).from(sessions).where(eq(sessions.userId, this.userId));
     if (!ids.length) return 0;
-    const [row] = await this.db.select({ n: sql<number>`count(*)::int` }).from(traceEvents)
+    const [row] = await this.db.select({ n: sql<number>`count(*)` }).from(traceEvents)
       .where(and(inArray(traceEvents.sessionId, ids.map(({ id }) => id)), eq(traceEvents.kind, "turn_finished")));
     return Math.min(30, row?.n ?? 0);
   }

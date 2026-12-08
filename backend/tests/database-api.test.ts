@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
+import { homedir } from "node:os";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig, resolveProjectPath } from "../src/config.js";
@@ -11,18 +10,26 @@ import { TraceRecorder } from "../src/core/trace-recorder.js";
 import { createDatabase } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
 import { messages, prunedToolArchives, todos } from "../src/db/schema.js";
-import * as schema from "../src/db/schema.js";
-import { PgVectorMemoryProvider } from "../src/memory/providers/pgvector-provider.js";
+import { SQLiteVectorMemoryProvider } from "../src/memory/providers/sqlite-vector-provider.js";
 
-const config = { ...loadConfig(), DEFAULT_USER_ID: `api-test-${randomUUID()}` };
-const { client, db } = createDatabase(config.DATABASE_URL);
-const app = createApp(config);
+let config = { ...loadConfig(), EXECUTION_ENV: "local" as const, DEFAULT_USER_ID: `api-test-${randomUUID()}` };
+let database: ReturnType<typeof createDatabase>;
+let client: typeof database.client;
+let db: typeof database.db;
+let app: ReturnType<typeof createApp>;
+let directory: string;
 let workspace: string;
 let sessionId: string;
 
 beforeAll(async () => {
   await mkdir(resolveProjectPath(".cache"), { recursive: true });
-  workspace = await mkdtemp(resolveProjectPath(".cache/flux-api-"));
+  directory = await realpath(await mkdtemp(resolveProjectPath(".cache/flux-api-")));
+  workspace = join(directory, "workspace");
+  await mkdir(workspace);
+  config = { ...config, SQLITE_DB_PATH: join(directory, "test.db"), DEFAULT_WORKSPACE_PATH: workspace, SKILLS_DIR: join(directory, "skills") };
+  database = createDatabase(config.SQLITE_DB_PATH);
+  ({ client, db } = database);
+  app = createApp(config);
   await writeFile(join(workspace, "README.md"), "工作区预览");
   await writeFile(join(workspace, "large.txt"), "a".repeat(200 * 1024 - 1) + "中文");
   await symlink(resolveProjectPath("docs/project-plan.md"), join(workspace, "external-link"));
@@ -39,75 +46,79 @@ afterAll(async () => {
   try {
     if (sessionId) await app.inject({ method: "DELETE", url: `/api/sessions/${sessionId}` });
   } finally {
-    await app.close();
-    await client.end();
-    if (workspace) await rm(workspace, { recursive: true, force: true });
+    await app?.close();
+    client?.close();
+    if (directory) await rm(directory, { recursive: true, force: true });
   }
 });
 
-test("真实迁移可重复执行，业务表包含索引且无物理外键", async () => {
-  await Promise.all([migrate(client), migrate(client)]);
-  const names = await client<{ tablename: string }[]>`
-    SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
-  `;
-  expect(names.map((row) => row.tablename)).toEqual([
+test("SQLite 迁移可重复执行，包含 12 张业务表及 FTS5 索引", () => {
+  migrate(client);
+  migrate(client);
+  expect(client.pragma("journal_mode", { simple: true })).toBe("wal");
+  expect(client.pragma("busy_timeout", { simple: true })).toBe(5000);
+  expect(client.pragma("synchronous", { simple: true })).toBe(1);
+  const tables = client.prepare(`SELECT name FROM pragma_table_list
+    WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).pluck().all();
+  expect(tables).toEqual([
     "cron_jobs", "cron_runs", "eval_runs", "external_memories", "memory_entries", "messages",
     "pruned_tool_archives", "sessions", "system_prompts", "todos", "tool_approvals", "trace_events",
   ]);
-  const foreignKeys = await client`
-    SELECT constraint_name FROM information_schema.table_constraints
-    WHERE table_schema = 'public' AND constraint_type = 'FOREIGN KEY'
-  `;
-  expect(foreignKeys).toEqual([]);
-  const indexes = await client<{ indexdef: string }[]>`
-    SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename IN ('messages','external_memories','todos')
-  `;
-  for (const expected of [
-    /hnsw \(embedding vector_cosine_ops\)/u, /gin \(content gin_trgm_ops\)/u, /gin \(search_tsv\)/u,
-    /UNIQUE INDEX .+ \(session_id, seq\)/u, /UNIQUE INDEX .+ \(session_id, item_key\)/u,
-  ]) {
-    expect(indexes.some((row) => expected.test(row.indexdef))).toBe(true);
-  }
+  for (const table of tables) expect(client.prepare("SELECT * FROM pragma_foreign_key_list(?)").all(table)).toEqual([]);
+  const names = client.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger')").pluck().all();
+  expect(names).toEqual(expect.arrayContaining(["messages_fts", "messages_fts_trigram", "messages_fts_insert",
+    "messages_fts_update", "messages_fts_delete", "messages_session_seq_uq", "todos_session_item_uq"]));
 });
 
-test("HNSW 候选不足时按距离返回符合用户与状态条件的记忆", async () => {
-  const isolated = postgres(config.DATABASE_URL, { max: 1 });
-  try {
-    await isolated`CREATE TEMP TABLE external_memories (LIKE public.external_memories INCLUDING ALL)`;
-    await isolated`INSERT INTO external_memories (id, user_id, fact_text, status, embedding)
-      SELECT 'near-' || i, CASE WHEN i % 3 = 0 THEN 'other' ELSE 'owner' END,
-        'nearby', CASE i % 3 WHEN 0 THEN 'active' WHEN 1 THEN 'superseded' ELSE 'deleted' END,
-        ('[1,' || (i / 100000.0)::text || repeat(',0', 382) || ']')::vector
-      FROM generate_series(1, 480) AS i`;
-    await isolated`INSERT INTO external_memories (id, user_id, fact_text, status, embedding)
-      SELECT 'eligible-' || i, 'owner', 'eligible', 'active',
-        ('[1,' || i::text || repeat(',0', 382) || ']')::vector
-      FROM generate_series(1, 12) AS i`;
-    await isolated`ANALYZE external_memories`;
-    // 固定查询计划，确保小规模测试数据也经过 HNSW 候选扫描。
-    await isolated`SET enable_sort = off`;
-    await isolated`SET hnsw.iterative_scan = 'off'`;
-    const vector = [1, ...Array<number>(383).fill(0)];
-    const indexed = await isolated`SELECT id FROM external_memories WHERE user_id = 'owner' AND status = 'active'
-      ORDER BY embedding <=> ${JSON.stringify(vector)}::vector LIMIT 5`;
-    expect(indexed).toHaveLength(0);
+test("精确向量检索按余弦相似度排序并隔离用户和状态", async () => {
+  const provider = new SQLiteVectorMemoryProvider(db, new ModelClient(config), config);
+  const vector = (value: number) => [1, value, ...Array<number>(382).fill(0)];
+  const save = (owner: string, text: string, value: number) => provider["save"](owner, null, text, vector(value), null);
+  const first = await save("owner", "最近", 1);
+  const second = await save("owner", "次近", 2);
+  await save("owner", "较远", 3);
+  await save("other", "其他用户", 0);
+  const gone = await save("owner", "删除条目", 0);
+  await provider.remove("owner", gone.id);
+  await save("owner", "旧条目", 0);
+  client.prepare("UPDATE external_memories SET status = 'superseded' WHERE fact_text = ?").run("旧条目");
+  expect(client.prepare("SELECT length(embedding) FROM external_memories WHERE id = ?").pluck().get(first.id)).toBe(1536);
+  const matches = await provider["nearest"]("owner", vector(0), "active", 2);
+  expect(matches.map(({ id }) => id)).toEqual([first.id, second.id]);
+  expect(matches.map(({ score }) => score)).toEqual([expect.closeTo(1 / Math.sqrt(2), 6), expect.closeTo(1 / Math.sqrt(5), 6)]);
+  expect(await provider.search("missing", "查询", "active", 5, new AbortController().signal)).toEqual([]);
+});
 
-    const provider = new PgVectorMemoryProvider(drizzle(isolated, { schema }), new ModelClient(config), config);
-    const results = await provider["nearest"]("owner", vector, "active", 5);
-    expect(results.map(({ id }) => id)).toEqual(["eligible-1", "eligible-2", "eligible-3", "eligible-4", "eligible-5"]);
-    expect(results.map(({ score }) => score)).toEqual([1, 2, 3, 4, 5].map((value) =>
-      expect.closeTo(1 / Math.hypot(1, value), 6)));
-    expect(await provider["nearest"]("missing", vector, "active", 5)).toEqual([]);
-  } finally {
-    await isolated.end();
-  }
+test("本机目录浏览支持主目录、隐藏目录与路径规范化", async () => {
+  const home = await realpath(homedir());
+  const dirs = (path: string, showHidden?: string) => app.inject({
+    url: "/api/filesystem/dirs", query: { path, ...(showHidden ? { showHidden } : {}) },
+  });
+  expect((await dirs("~")).json()).toMatchObject({ homePath: home, currentPath: home });
+  const base = join(directory, "directory-browser");
+  await mkdir(base);
+  await mkdir(join(base, ".hidden"));
+  await mkdir(join(base, "b"));
+  await mkdir(join(base, "a"));
+  await writeFile(join(base, "file.txt"), "文件");
+  await symlink(join(base, "missing"), join(base, "unavailable"));
+  expect((await dirs(base)).json()).toEqual({ homePath: home, currentPath: base, parentPath: directory,
+    entries: [{ name: "a", path: join(base, "a") }, { name: "b", path: join(base, "b") }] });
+  expect((await dirs(base, "true")).json().entries).toHaveLength(3);
+  expect((await dirs(join(base, "missing"))).statusCode).toBe(404);
+  expect((await dirs(base, "1")).statusCode).toBe(400);
+  const link = join(directory, "linked-workspace");
+  await symlink(base, link);
+  const created = await app.inject({ method: "POST", url: "/api/sessions", payload: { workspacePath: link } });
+  expect(created.statusCode, created.body).toBe(201);
+  expect(created.json()).toMatchObject({ workspacePath: base });
 });
 
 test("会话、工作区、消息、归档和待办经真实 HTTP handler 读写", async () => {
   const base = `/api/sessions/${sessionId}`;
   expect((await app.inject("/api/health")).json()).toMatchObject({ status: "ok", database: "connected" });
-  const list = await app.inject("/api/sessions?includeCron=false&limit=1");
-  expect(list.json().sessions).toMatchObject([{ id: sessionId, title: "集成测试" }]);
+  const list = await app.inject("/api/sessions?includeCron=false");
+  expect(list.json().sessions).toContainEqual(expect.objectContaining({ id: sessionId, title: "集成测试" }));
   const detail = await app.inject(base);
   expect(detail.json()).toMatchObject({ id: sessionId, systemPromptHash: expect.any(String),
     snapshotMemory: { memoryBlock: "", userBlock: "" } });
@@ -150,12 +161,16 @@ test("会话、工作区、消息、归档和待办经真实 HTTP handler 读写
   expect((await app.inject(`/api/archives/${archived}`)).json()).toMatchObject({ rawOutput, messageId: toolMessageId });
   expect((await app.inject(`${base}/todos`)).json()).toMatchObject({ todos: [{ content: "读取目录" }] });
 
-  const [fts] = await client<{ apple: boolean; pear: boolean }[]>`
-    SELECT search_tsv @@ to_tsquery('english', 'apple') AS apple,
-           search_tsv @@ to_tsquery('english', 'pear') AS pear
-    FROM messages WHERE id = ${toolMessageId}
-  `;
-  expect(fts).toEqual({ apple: true, pear: false });
+  for (const table of ["messages_fts", "messages_fts_trigram"]) {
+    const matches = client.prepare(`SELECT rowid FROM ${table}
+      WHERE ${table} MATCH ? AND rowid = (SELECT rowid FROM messages WHERE id = ?)`);
+    expect(matches.all("apple", toolMessageId)).toHaveLength(1);
+    expect(matches.all("pear", toolMessageId)).toHaveLength(0);
+    client.prepare("UPDATE messages SET content = ? WHERE id = ?").run("plums", toolMessageId);
+    expect(matches.all("apple", toolMessageId)).toHaveLength(0);
+    expect(matches.all("plums", toolMessageId)).toHaveLength(1);
+    client.prepare("UPDATE messages SET content = ? WHERE id = ?").run(rawOutput, toolMessageId);
+  }
 
   const trace = new TraceRecorder(db, sessionId, turnId);
   trace.record("model_response", { inputTokens: 10, outputTokens: 2, cachedTokens: 4 });
@@ -182,14 +197,16 @@ test("删除会话后同时清除其所属消息和轨迹", async () => {
   const turnId = `turn_${randomUUID()}`;
   const base = `/api/sessions/${id}`;
   try {
-    await db.insert(messages).values({ id: `msg_${randomUUID()}`, sessionId: id, turnId, seq: 1, role: "user", content: "删除验证" });
+    await db.insert(messages).values({ id: `msg_${randomUUID()}`, sessionId: id, turnId, seq: 1, role: "user", content: "erasefixture" });
     const trace = new TraceRecorder(db, id, turnId);
     trace.record("turn_finished", { exitReason: "completed" });
     await trace.flush();
 
     expect((await app.inject({ method: "DELETE", url: base })).json()).toEqual({ deleted: true, id });
     expect((await app.inject(base)).statusCode).toBe(404);
-    expect(await client`SELECT id FROM messages WHERE session_id = ${id}`).toHaveLength(0);
+    expect(client.prepare("SELECT id FROM messages WHERE session_id = ?").all(id)).toHaveLength(0);
+    expect(client.prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'erasefixture'").all()).toHaveLength(0);
+    expect(client.prepare("SELECT rowid FROM messages_fts_trigram WHERE messages_fts_trigram MATCH 'erasefixture'").all()).toHaveLength(0);
     expect((await app.inject(`/api/traces/${turnId}`)).json()).toEqual({ turnId, sessionId: null, events: [] });
   } finally {
     await app.inject({ method: "DELETE", url: base });

@@ -25,19 +25,20 @@ export const sessionSearchInput = z.object({
 const summary = { id: sessions.id, title: sessions.title, lineageRootId: sessions.lineageRootId,
   source: sessions.source, updatedAt: sessions.updatedAt };
 const preview = { id: messages.id, sessionId: messages.sessionId, seq: messages.seq, role: messages.role,
-  content: sql<string>`left(${messages.content}, 2000)` };
+  content: sql<string>`substr(${messages.content}, 1, 2000)` };
 
 export async function sessionSearch(db: Database, userId: string, input: z.infer<typeof sessionSearchInput>) {
   const owner = eq(sessions.userId, userId);
   if (input.mode === "BROWSE") {
-    const priority = sql<number>`CASE WHEN ${sessions.source} = 'cron' THEN 1 ELSE 0 END`.as("priority");
+    const priority = sql<number>`CASE WHEN ${sessions.source} = 'cron' THEN 1 ELSE 0 END`;
     // 每条血缘先选一个会话，再按来源与更新时间排列浏览结果。
-    const recent = db.selectDistinctOn([sessions.lineageRootId], { ...summary, priority }).from(sessions)
-      .where(and(owner, notInArray(sessions.source, ["subagent", "eval"])))
-      .orderBy(sessions.lineageRootId, priority, desc(sessions.updatedAt), desc(sessions.id)).as("recent");
+    const ordinal = sql`row_number() OVER (PARTITION BY ${sessions.lineageRootId}
+      ORDER BY ${priority}, ${sessions.updatedAt} DESC, ${sessions.id} DESC)`.as("ordinal");
+    const recent = db.select({ ...summary, priority: priority.as("priority"), ordinal }).from(sessions)
+      .where(and(owner, notInArray(sessions.source, ["subagent", "eval"]))).as("recent");
     const { id, title, lineageRootId, source, updatedAt } = recent;
-    return { sessions: await db.select({ id, title, lineageRootId, source, updatedAt }).from(recent)
-      .orderBy(recent.priority, desc(updatedAt), desc(id)).limit(input.limit) };
+    return { sessions: await db.select({ id, title, lineageRootId, source, updatedAt }).from(recent).where(eq(recent.ordinal, 1))
+      .orderBy(asc(recent.priority), desc(updatedAt), desc(id)).limit(input.limit) };
   }
   if (input.mode === "DISCOVERY") {
     const eligible = await db.select(summary).from(sessions).where(and(owner, notInArray(sessions.source, ["subagent", "eval"])));
@@ -74,20 +75,25 @@ export async function sessionSearch(db: Database, userId: string, input: z.infer
 
 // 全文排名优先，其次用三元组覆盖中文片段；短词按字面子串匹配。
 function lexicalSearch(db: Database, ids: string[], query: string, limit: number, cron: string[] = [], lineageBySession?: string) {
-  const exact = `%${query.replace(/[\\%_]/gu, "\\$&")}%`;
-  const fts = sql`${messages.searchTsv} @@ websearch_to_tsquery('english', ${query})`;
-  const substring = sql`${messages.content} ILIKE ${exact}`;
-  const trigram = sql`${messages.content} % ${query}`;
-  const rank = sql<number>`(CASE WHEN ${fts} THEN 2 + ts_rank_cd(${messages.searchTsv}, websearch_to_tsquery('english', ${query}))
-    WHEN ${substring} THEN 1 ELSE similarity(${messages.content}, ${query}) END)
+  const exact = `%${query.replace(/[!%_]/gu, "!$&")}%`;
+  const phrase = (value: string) => '"' + value.replaceAll('"', '""') + '"';
+  const ftsQuery = query.split(/\s+/u).map(phrase).join(" AND ");
+  const rowid = sql`${messages}."rowid"`;
+  const fts = sql`${rowid} IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ${ftsQuery})`;
+  const searchable = sql`CASE WHEN ${messages.role} = 'tool' THEN substr(${messages.content}, 1, 8192) ELSE ${messages.content} END`;
+  const substring = sql`${searchable} LIKE ${exact} ESCAPE '!'`;
+  const secondary = Array.from(query).length >= 3
+    ? sql`${rowid} IN (SELECT rowid FROM messages_fts_trigram WHERE messages_fts_trigram MATCH ${phrase(query)})`
+    : substring;
+  const rank = sql<number>`(CASE WHEN ${fts} THEN 2 ELSE 1 END)
     * ${cron.length ? sql`CASE WHEN ${inArray(messages.sessionId, cron)} THEN 0.3 ELSE 1 END` : sql`1`}`;
-  const matches = and(inArray(messages.sessionId, ids), or(fts, substring, Array.from(query).length >= 3 ? trigram : undefined));
+  const matches = and(inArray(messages.sessionId, ids), or(fts, secondary));
   const fields = { ...preview, content: preview.content.as("content"), score: rank.as("score") };
   if (lineageBySession === undefined) {
     return db.select(fields).from(messages).where(matches).orderBy(desc(rank), desc(messages.createdAt), desc(messages.id)).limit(limit);
   }
   // 会话归属和血缘由前一次查询提供，先选每条血缘的最高分消息，再限制结果数。
-  const lineage = sql`(${lineageBySession}::jsonb ->> ${messages.sessionId})`;
+  const lineage = sql`(${lineageBySession} ->> ${messages.sessionId})`;
   const ordinal = sql`row_number() OVER (PARTITION BY ${lineage} ORDER BY ${rank} DESC, ${messages.createdAt} DESC, ${messages.id} DESC)`;
   const ranked = db.select({ ...fields, createdAt: messages.createdAt, ordinal: ordinal.as("ordinal") })
     .from(messages).where(matches).as("ranked");

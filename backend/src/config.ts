@@ -1,4 +1,5 @@
 import { config as loadEnv } from "dotenv";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -9,20 +10,17 @@ loadEnv({ path: resolve(projectRoot, ".env"), quiet: true });
 const optional = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => value === "" ? undefined : value, schema.optional());
 const httpUrl = z.url({ protocol: /^https?$/ });
-const projectPath = z.string().trim().min(1).transform((path) => resolve(projectRoot, path));
+const projectPath = z.string().trim().min(1).transform(resolveProjectPath);
 const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3010),
   HOST: z.string().trim().min(1).default("0.0.0.0"),
   DEFAULT_USER_ID: z.string().trim().min(1).max(64).default("default-user"),
   DEFAULT_WORKSPACE_PATH: z.preprocess((value) => value ?? "./workspace-data/default", projectPath),
-  WORKSPACE_ACCESS_ROOT: z.preprocess((value) => value ?? ".", projectPath),
   SKILLS_DIR: z.preprocess((value) => value ?? "./skills", projectPath),
   EXECUTION_ENV: z.enum(["local", "docker"]).default("local"),
   DOCKER_SANDBOX_IMAGE: z.string().trim().min(1).default("flux-sandbox:latest"),
-  CRON_SCRIPT_DIR: optional(projectPath),
-  DOCKER_WORKSPACE_HOST_ROOT: optional(z.string().trim().min(1)),
   FLUX_CACHE_DIR: z.preprocess((value) => value ?? "./.cache", projectPath),
-  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
+  SQLITE_DB_PATH: z.preprocess((value) => value ?? "./data/flux.db", projectPath),
   LLM_API_KEY: z.string().trim().min(1),
   LLM_BASE_URL: httpUrl,
   LLM_MODEL: z.string().trim().min(1),
@@ -64,5 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 export function resolveProjectPath(path: string) {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return resolve(homedir(), "." + path.slice(1));
   return resolve(projectRoot, path);
 }

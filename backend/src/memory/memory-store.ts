@@ -29,9 +29,9 @@ export class MemoryStore {
   }
 
   async mutate(userId: string, sourceSessionId: string | null, operations: Operation[]) {
-    return this.db.transaction(async (tx) => {
-      const original = await tx.select().from(memoryEntries).where(eq(memoryEntries.userId, userId))
-        .orderBy(asc(memoryEntries.createdAt), asc(memoryEntries.id));
+    return this.db.transaction((tx) => {
+      const original = tx.select().from(memoryEntries).where(eq(memoryEntries.userId, userId))
+        .orderBy(asc(memoryEntries.createdAt), asc(memoryEntries.id)).all();
       const entries = [...original];
       const results = operations.map((operation) => apply(entries, operation, userId, sourceSessionId));
       const usage = measure(entries);
@@ -43,14 +43,14 @@ export class MemoryStore {
       const before = new Map(original.map((entry) => [entry.id, entry]));
       const after = new Set(entries.map((entry) => entry.id));
       const removed = original.filter((entry) => !after.has(entry.id)).map((entry) => entry.id);
-      if (removed.length) await tx.delete(memoryEntries).where(inArray(memoryEntries.id, removed));
+      if (removed.length) tx.delete(memoryEntries).where(inArray(memoryEntries.id, removed)).run();
       for (const entry of entries) {
         const previous = before.get(entry.id);
-        if (!previous) await tx.insert(memoryEntries).values(entry);
-        else if (previous !== entry) await tx.update(memoryEntries).set(entry).where(eq(memoryEntries.id, entry.id));
+        if (!previous) tx.insert(memoryEntries).values(entry).run();
+        else if (previous !== entry) tx.update(memoryEntries).set(entry).where(eq(memoryEntries.id, entry.id)).run();
       }
       return { limits, usage, entries, results };
-    }, { isolationLevel: "serializable" });
+    }, { behavior: "immediate" });
   }
 }
 

@@ -12,23 +12,22 @@ import { InternalTurns } from "./core/internal-turn.js";
 import { ModelClient } from "./core/model-client.js";
 import { TitleGenerator } from "./core/title-generator.js";
 import { CronScheduler } from "./cron/scheduler.js";
-import { OperatorScripts } from "./cron/operator-scripts.js";
 import { createDatabase } from "./db/client.js";
 import { migrate } from "./db/migrate.js";
 import { ApiError } from "./errors.js";
 import { EvalRunner } from "./eval/runner.js";
 import { SemanticMemoryManager } from "./memory/memory-manager.js";
 import { MemoryStore } from "./memory/memory-store.js";
-import { PgVectorMemoryProvider } from "./memory/providers/pgvector-provider.js";
+import { SQLiteVectorMemoryProvider } from "./memory/providers/sqlite-vector-provider.js";
 import { registerApprovalRoutes } from "./routes/approvals.js";
 import { registerCronRoutes } from "./routes/cron.js";
 import { registerEvalRoutes } from "./routes/eval.js";
+import { registerFilesystemRoutes } from "./routes/filesystem.js";
 import { registerMemoryRoutes } from "./routes/memory.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 import { registerTraceRoutes } from "./routes/traces.js";
 import { registerTurnRoutes } from "./routes/turns.js";
-import { scopedWorkspace } from "./routes/workspace.js";
 import { ApprovalGate } from "./tools/approval-gate.js";
 import { EnvironmentManager } from "./tools/env/manager.js";
 import { createToolRegistry } from "./tools/registry.js";
@@ -44,13 +43,13 @@ type RuntimeExtensions = {
 export function createApp(config: Config = loadConfig(), extensions: RuntimeExtensions = {}) {
   const logger: FastifyBaseLogger = pino({ level: process.env.NODE_ENV === "test" ? "silent" : "info" });
   const app = Fastify({ loggerInstance: logger, return503OnClosing: true, forceCloseConnections: "idle", bodyLimit: 4_194_304 });
-  const { client, db } = createDatabase(config.DATABASE_URL);
+  const { client, db } = createDatabase(config.SQLITE_DB_PATH);
   const model = new ModelClient(config);
   const prompts = new SystemPromptBuilder(db, config.SKILLS_DIR);
   const titles = new TitleGenerator(db, model);
   const activeTurns = new ActiveTurns();
   const memory = new MemoryStore(db);
-  const semantic = new SemanticMemoryManager(new PgVectorMemoryProvider(db, model, config), logger);
+  const semantic = new SemanticMemoryManager(new SQLiteVectorMemoryProvider(db, model, config), logger);
   const approvals = new ApprovalGate(db);
   const environments = new EnvironmentManager(config);
   const skills = new SkillRegistry(config.SKILLS_DIR);
@@ -64,9 +63,8 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
     compressionRatio: config.CONTEXT_COMPRESSION_RATIO, contextCompressor: new ConversationCompressor(db, model, prompts),
     memoryManager: semantic, toolRegistry, ...extensions });
   const internal = new InternalTurns(db, prompts, loop, activeTurns, config.DEFAULT_WORKSPACE_PATH, config.DEFAULT_USER_ID);
-  const scripts = config.CRON_SCRIPT_DIR
-    ? new OperatorScripts(config.CRON_SCRIPT_DIR, config.WORKSPACE_ACCESS_ROOT, config.DOCKER_SANDBOX_IMAGE) : undefined;
-  const scheduler = new CronScheduler(db, internal, config.DEFAULT_USER_ID, config.DEFAULT_WORKSPACE_PATH, logger, skills, scripts);
+  const scheduler = new CronScheduler(db, internal, config.DEFAULT_USER_ID, config.DEFAULT_WORKSPACE_PATH, logger, skills,
+    (id) => environments.release(id));
   const evaluator = new EvalRunner(db, model, internal, config.DEFAULT_USER_ID, config.LLM_MODEL,
     config.AUX_LLM_MODEL ?? config.LLM_MODEL);
   registerCronTool(toolRegistry, scheduler);
@@ -94,8 +92,7 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
 
   app.addHook("onReady", async () => {
     await mkdir(config.DEFAULT_WORKSPACE_PATH, { recursive: true });
-    await scopedWorkspace(config.DEFAULT_WORKSPACE_PATH, config.WORKSPACE_ACCESS_ROOT);
-    await migrate(client);
+    migrate(client);
     await approvals.recoverPending(config.DEFAULT_USER_ID);
     await environments.cleanupOrphans();
     scheduler.start();
@@ -106,7 +103,7 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
       await scheduler.close();
       await Promise.all([semantic.drain(), environments.cleanup()]);
     }
-    finally { await client.end({ timeout: 5 }); }
+    finally { client.close(); }
   });
 
   app.get("/api/health", async (request, reply) => {
@@ -118,7 +115,7 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
       memoryCircuitBreaker: semantic.status(),
     };
     try {
-      await client`SELECT 1`;
+      client.prepare("SELECT 1").get();
       return { status: "ok", database: "connected", ...state };
     } catch (error) {
       request.log.error({ err: error }, "数据库健康检查失败");
@@ -127,7 +124,8 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
   });
 
   registerSessionRoutes(app, { db, config, prompts, activeTurns, releaseEnvironment: (id) => environments.release(id) });
-  registerTurnRoutes(app, db, config.DEFAULT_USER_ID, loop, activeTurns, config.WORKSPACE_ACCESS_ROOT);
+  registerTurnRoutes(app, db, config.DEFAULT_USER_ID, loop, activeTurns);
+  registerFilesystemRoutes(app);
   registerTraceRoutes(app, db, config.DEFAULT_USER_ID);
   registerApprovalRoutes(app, db, config.DEFAULT_USER_ID, approvals);
   registerMemoryRoutes(app, { db, userId: config.DEFAULT_USER_ID, prompts, memory, semantic });

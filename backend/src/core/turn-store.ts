@@ -29,21 +29,21 @@ export async function readNextSequence(db: Database, sessionId: string) {
 
 // 回复、工具结果和这次请求的用量一起提交，历史可直接用于重放。
 export async function persistTurnStep(db: Database, sessionId: string, rows: MessageWrite[], usage?: ModelUsage & { estimatedContextTokens: number }) {
-  return await db.transaction(async (tx) => {
+  return await db.transaction((tx) => {
     const assignments = usage ? {
       totalInputTokens: sql`${sessions.totalInputTokens} + ${usage.inputTokens}`,
       totalOutputTokens: sql`${sessions.totalOutputTokens} + ${usage.outputTokens}`,
       totalCachedTokens: sql`${sessions.totalCachedTokens} + ${usage.cachedTokens}`,
       estimatedContextTokens: usage.estimatedContextTokens,
     } : {};
-    const [session] = await tx.update(sessions).set({ ...assignments, updatedAt: new Date() })
+    const [session] = tx.update(sessions).set({ ...assignments, updatedAt: new Date() })
       .where(eq(sessions.id, sessionId)).returning({
         totalInputTokens: sessions.totalInputTokens,
         totalOutputTokens: sessions.totalOutputTokens,
         totalCachedTokens: sessions.totalCachedTokens,
-      });
+      }).all();
     if (!session) throw new Error("保存对话时会话已不存在");
-    if (rows.length) await tx.insert(messages).values(rows);
+    if (rows.length) tx.insert(messages).values(rows).run();
     return session;
   });
 }

@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open, readdir, realpath, stat } from "node:fs/promises";
+import { access, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isWithin, permittedWorkspacePath } from "../context/context-files.js";
 import { ApiError } from "../errors.js";
@@ -9,20 +9,14 @@ const previewLimit = 200 * 1024;
 export async function workspaceRoot(path: string): Promise<string> {
   try {
     const root = await realpath(path);
-    if ((await stat(root)).isDirectory()) return root;
+    if ((await stat(root)).isDirectory()) {
+      await access(root, constants.R_OK | constants.X_OK);
+      return root;
+    }
   } catch (error) {
-    if (!isMissing(error)) throw error;
+    if (!isMissing(error) && !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
   }
   throw new ApiError(400, "VALIDATION_ERROR", "工作区必须是可访问的目录");
-}
-
-export async function scopedWorkspace(path: string, accessRoot: string) {
-  const root = await workspaceRoot(path);
-  const access = await workspaceRoot(accessRoot);
-  if (!isWithin(access, root) || !permittedWorkspacePath(relative(access, root))) {
-    throw new ApiError(400, "VALIDATION_ERROR", "工作区必须位于服务配置的目录内");
-  }
-  return root;
 }
 
 export async function browseWorkspace(workspacePath: string, path: string, mode: "tree" | "content") {

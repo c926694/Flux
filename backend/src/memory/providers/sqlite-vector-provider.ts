@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { and, asc, cosineDistance, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import OpenAI from "openai";
 import { z } from "zod";
 import type { Config } from "../../config.js";
@@ -17,7 +17,7 @@ const factSchema = z.object({ facts: z.array(z.object({
   text: z.string().trim().min(1).max(800), supersedes: z.string().max(800).optional(),
 })).max(5) });
 
-export class PgVectorMemoryProvider implements MemoryProvider {
+export class SQLiteVectorMemoryProvider implements MemoryProvider {
   readonly #remote?: OpenAI;
   #extractor?: Promise<import("@huggingface/transformers").FeatureExtractionPipeline>;
 
@@ -92,30 +92,38 @@ export class PgVectorMemoryProvider implements MemoryProvider {
   }
 
   private async nearest(userId: string, vector: number[], status: MemoryStatus, limit: number) {
-    const distance = cosineDistance(externalMemories.embedding, vector);
-    const query = this.db.select({ ...itemColumns, score: sql<number>`1 - (${distance})` }).from(externalMemories)
-      .where(this.filter(userId, status)).limit(limit);
-    const nearby = await query.orderBy(asc(distance));
-    if (nearby.length === limit) return nearby;
-
-    // HNSW 在扫描候选后应用用户与状态条件。改变排序表达式可强制对筛选结果精确排序。
-    return query.orderBy(asc(sql`(${distance}) + 0`), asc(externalMemories.id));
+    const rows = this.db.select().from(externalMemories).where(this.filter(userId, status)).all();
+    const queryNorm = Math.hypot(...vector);
+    return rows.map(({ embedding, ...item }) => {
+      let dot = 0;
+      let square = 0;
+      for (const [index, value] of vector.entries()) {
+        const component = embedding.readFloatLE(index * 4);
+        dot += component * value;
+        square += component * component;
+      }
+      const divisor = queryNorm * Math.sqrt(square);
+      const score = divisor ? Math.min(1, Math.max(-1, dot / divisor)) : 0;
+      return { ...item, score };
+    }).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, limit);
   }
 
   // 模型推理发生在事务外，事务只负责写入及标记旧事实。
   private async save(userId: string, sessionId: string | null, factText: string, embedding: number[], older: string | null): Promise<MemoryItem> {
-    return this.db.transaction(async (tx) => {
-      const [source] = sessionId ? await tx.select({ id: sessions.id }).from(sessions)
-        .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId))) : [];
-      const [item] = await tx.insert(externalMemories).values({
-        id: `ext_${randomUUID()}`, userId, sessionId: source?.id ?? null, factText, embedding,
+    const bytes = Buffer.alloc(384 * 4);
+    embedding.forEach((value, index) => bytes.writeFloatLE(value, index * 4));
+    return this.db.transaction((tx) => {
+      const source = sessionId ? tx.select({ id: sessions.id }).from(sessions)
+        .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId))).get() : undefined;
+      const item = tx.insert(externalMemories).values({
+        id: `ext_${randomUUID()}`, userId, sessionId: source?.id ?? null, factText, embedding: bytes,
       })
-        .returning(itemColumns);
+        .returning(itemColumns).get();
       if (!item) throw new Error("语义记忆写入未返回记录");
-      if (older) await tx.update(externalMemories).set({ status: "superseded", supersededById: item.id, updatedAt: new Date() })
-        .where(and(eq(externalMemories.id, older), eq(externalMemories.userId, userId), eq(externalMemories.status, "active")));
+      if (older) tx.update(externalMemories).set({ status: "superseded", supersededById: item.id, updatedAt: new Date() })
+        .where(and(eq(externalMemories.id, older), eq(externalMemories.userId, userId), eq(externalMemories.status, "active"))).run();
       return { ...item, score: null };
-    });
+    }, { behavior: "immediate" });
   }
 
   private async embed(text: string, kind: "query" | "passage", signal: AbortSignal) {

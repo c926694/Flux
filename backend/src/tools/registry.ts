@@ -38,7 +38,7 @@ export class ToolRegistry implements ToolRegistryPort {
       } });
   }
 
-  definitions(context: Pick<ToolContext, "session">) {
+  definitions(context: Pick<ToolContext, "scheduled">) {
     return [...this.#tools].filter(([name, tool]) => this.allowed(name, tool, context))
       .map(([, tool]) => tool.definition);
   }
@@ -51,8 +51,11 @@ export class ToolRegistry implements ToolRegistryPort {
     try { raw = JSON.parse(call.arguments || "{}"); }
     catch { throw new ApiError(400, "VALIDATION_ERROR", "工具参数必须是 JSON"); }
     const { arguments: args, risk, execute } = tool.prepare(raw, context);
+    if (context.scheduled && call.name === "todo_list" && args.todos !== undefined) {
+      throw new ApiError(403, "FORBIDDEN", "定时对话仅可读取会话待办");
+    }
     return { arguments: args, riskLevel: risk, execute: async (): Promise<{ status: ToolOutcome; output: string }> => {
-      if (risk !== "safe") {
+      if (risk !== "safe" && !context.scheduled) {
         const approval = await this.approvals.wait(context, call.name, args, risk);
         if (!approval.allowed) return { status: "rejected", output: JSON.stringify({ error: approval.status ?? "rejected", note: approval.note }) };
       }
@@ -62,9 +65,10 @@ export class ToolRegistry implements ToolRegistryPort {
     } };
   }
 
-  // 定时任务只使用工作区和会话的只读工具。
-  private allowed(name: string, tool: Tool, { session }: Pick<ToolContext, "session">) {
-    return session.source !== "cron" || (tool.readOnly && !name.startsWith("web_"));
+  // 无人值守权限跟随当次运行。交互式追聊沿用会话审批设置。
+  private allowed(name: string, tool: Tool, { scheduled }: Pick<ToolContext, "scheduled">) {
+    return !scheduled || tool.readOnly || name === "todo_list"
+      || (scheduled.allowSideEffects && ["write_file", "patch_file", "delete_file", "terminal"].includes(name));
   }
 }
 

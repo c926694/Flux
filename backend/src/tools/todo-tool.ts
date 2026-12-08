@@ -37,9 +37,9 @@ export async function updateTodos(db: Database, sessionId: string, input: z.infe
       set: { content: sql`excluded.content`, status: sql`excluded.status`, updatedAt: sql`excluded.updated_at` },
     });
   } else {
-    await db.transaction(async (tx) => {
-      await tx.delete(todos).where(eq(todos.sessionId, sessionId));
-      if (rows.length) await tx.insert(todos).values(rows);
+    await db.transaction((tx) => {
+      tx.delete(todos).where(eq(todos.sessionId, sessionId)).run();
+      if (rows.length) tx.insert(todos).values(rows).run();
     });
   }
   return { todos: [...next.values()] };

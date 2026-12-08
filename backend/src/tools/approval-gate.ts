@@ -62,26 +62,26 @@ export class ApprovalGate {
   }
 
   async resolve(id: string, userId: string, input: Decision) {
-    const result = await this.db.transaction(async (tx) => {
-      const [approval] = await tx.select().from(toolApprovals).where(eq(toolApprovals.id, id));
-      const [session] = approval ? await tx.select().from(sessions)
-        .where(and(eq(sessions.id, approval.sessionId), eq(sessions.userId, userId))) : [];
+    const result = await this.db.transaction((tx) => {
+      const [approval] = tx.select().from(toolApprovals).where(eq(toolApprovals.id, id)).all();
+      const [session] = approval ? tx.select().from(sessions)
+        .where(and(eq(sessions.id, approval.sessionId), eq(sessions.userId, userId))).all() : [];
       if (!approval || !session) throw new ApiError(404, "NOT_FOUND", "审批记录不存在");
       const waiting = this.#waiting.get(id);
       if (approval.status === "expired" || (approval.status === "pending" && (!waiting || waiting.signal.aborted))) {
         throw new ApiError(408, "APPROVAL_EXPIRED", "审批已过期");
       }
-      const [updated] = await tx.update(toolApprovals).set({ status: input.decision, decisionNote: input.note,
-        resolvedAt: new Date() }).where(and(eq(toolApprovals.id, id), eq(toolApprovals.status, "pending"))).returning();
+      const [updated] = tx.update(toolApprovals).set({ status: input.decision, decisionNote: input.note,
+        resolvedAt: new Date() }).where(and(eq(toolApprovals.id, id), eq(toolApprovals.status, "pending"))).returning().all();
       if (!updated) {
-        const [current] = await tx.select({ status: toolApprovals.status }).from(toolApprovals).where(eq(toolApprovals.id, id));
+        const [current] = tx.select({ status: toolApprovals.status }).from(toolApprovals).where(eq(toolApprovals.id, id)).all();
         if (current?.status === "expired") throw new ApiError(408, "APPROVAL_EXPIRED", "审批已过期");
         throw new ApiError(409, "CONFLICT", "审批已经处理");
       }
       let permissionMode = session.permissionMode;
       if (input.decision === "approved" && input.enableFullAccess) {
         permissionMode = "full_access";
-        await tx.update(sessions).set({ permissionMode, updatedAt: new Date() }).where(eq(sessions.id, approval.sessionId));
+        tx.update(sessions).set({ permissionMode, updatedAt: new Date() }).where(eq(sessions.id, approval.sessionId)).run();
       }
       return { updated, permissionMode };
     });

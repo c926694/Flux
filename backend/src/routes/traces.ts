@@ -31,7 +31,7 @@ export function registerTraceRoutes(app: FastifyInstance, db: Database, userId: 
     const createdAt = sql`min(${traceEvents.createdAt})`.mapWith(traceEvents.createdAt);
     const turns = await db.select({
       turnId: traceEvents.turnId,
-      eventCount: sql<number>`count(*)::integer`,
+      eventCount: sql<number>`count(*)`,
       exitReason: sql<string | null>`max(${traceEvents.payloadJson}->>'exitReason') FILTER (WHERE ${traceEvents.kind} = 'turn_finished')`,
       inputTokens: sumUsage("inputTokens"),
       outputTokens: sumUsage("outputTokens"),
@@ -48,6 +48,6 @@ function jsonLines(rows: ReturnType<typeof traceDTO>[]) { return rows.map((row) 
 
 // 每轮的用量由模型响应事件累加，避免重复计算会话累计值。
 function sumUsage(key: "inputTokens" | "outputTokens" | "cachedTokens") {
-  return sql<number>`coalesce(sum((${traceEvents.payloadJson}->>${key})::integer)
-    FILTER (WHERE ${traceEvents.kind} = 'model_response'), 0)::integer`;
+  return sql<number>`coalesce(sum(cast(${traceEvents.payloadJson}->>${key} AS integer))
+    FILTER (WHERE ${traceEvents.kind} = 'model_response'), 0)`;
 }

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, 
 import { join } from "node:path";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig, resolveProjectPath } from "../src/config.js";
@@ -26,7 +26,12 @@ import { memoryOperations, MemoryStore } from "../src/memory/memory-store.js";
 import { learnSecrets, redactForProvider } from "../src/memory/redactor.js";
 import { StreamingContextScrubber } from "../src/memory/scrubber.js";
 import { StuckCallGate } from "../src/memory/stuck-call-gate.js";
+import { SemanticMemoryManager } from "../src/memory/memory-manager.js";
+import { SQLiteVectorMemoryProvider } from "../src/memory/providers/sqlite-vector-provider.js";
 import { ApprovalGate } from "../src/tools/approval-gate.js";
+import { registerCronTool } from "../src/tools/cron-tool.js";
+import { createToolRegistry } from "../src/tools/registry.js";
+import { EnvironmentManager } from "../src/tools/env/manager.js";
 import { SkillRegistry } from "../src/tools/skill-tool.js";
 import { LocalEnvironment } from "../src/tools/env/local.js";
 import { patchWorkspaceFile, writeWorkspaceFile } from "../src/tools/file-tools.js";
@@ -35,8 +40,10 @@ import { todoInput, updateTodos } from "../src/tools/todo-tool.js";
 import { fetchPublicPage } from "../src/tools/web-tools.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 
-const config = { ...loadConfig(), DEFAULT_USER_ID: `integration-${randomUUID()}`, EXECUTION_ENV: "local" as const };
-const { db, client } = createDatabase(config.DATABASE_URL);
+let config = { ...loadConfig(), DEFAULT_USER_ID: `integration-${randomUUID()}`, EXECUTION_ENV: "local" as const };
+let database: ReturnType<typeof createDatabase>;
+let db: typeof database.db;
+let client: typeof database.client;
 const created: string[] = [];
 const evaluations: string[] = [];
 const jobs: string[] = [];
@@ -50,6 +57,9 @@ beforeAll(async () => {
   await mkdir(cache, { recursive: true });
   directory = await realpath(await mkdtemp(join(cache, "services-")));
   workspace = join(directory, "workspace");
+  config = { ...config, SQLITE_DB_PATH: join(directory, "test.db") };
+  database = createDatabase(config.SQLITE_DB_PATH);
+  ({ db, client } = database);
   await mkdir(workspace);
   app = createApp({ ...config, DEFAULT_WORKSPACE_PATH: workspace, SKILLS_DIR: join(directory, "skills") });
   origin = await app.listen({ host: "127.0.0.1", port: 0 });
@@ -64,7 +74,7 @@ afterAll(async () => {
   for (const id of evaluations) await db.delete(evalRuns).where(eq(evalRuns.id, id));
   await db.delete(memoryEntries).where(eq(memoryEntries.userId, config.DEFAULT_USER_ID));
   await db.delete(externalMemories).where(eq(externalMemories.userId, config.DEFAULT_USER_ID));
-  await client.end();
+  client?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
@@ -158,7 +168,7 @@ test("归档历史工具，保留当前轮；冷却期间保留活动消息", as
   expect(await db.select().from(prunedToolArchives).where(eq(prunedToolArchives.messageId, liveId))).toHaveLength(0);
 });
 
-test("PostgreSQL 拒绝归档写入时保留历史工具原文", async () => {
+test("SQLite 拒绝归档写入时保留历史工具原文", async () => {
   const row = await session();
   const turnId = "turn_" + randomUUID();
   const toolId = "msg_" + randomUUID();
@@ -169,9 +179,8 @@ test("PostgreSQL 拒绝归档写入时保留历史工具原文", async () => {
     { id: "msg_" + randomUUID(), sessionId: row.id, turnId, seq: 2,
       role: "user", content: "当前问题" },
   ]);
-  const url = new URL(config.DATABASE_URL);
-  url.searchParams.set("default_transaction_read_only", "on");
-  const readonly = createDatabase(url.href);
+  const readonly = createDatabase(config.SQLITE_DB_PATH);
+  readonly.client.pragma("query_only = ON");
   try {
     const context: TurnContext = { session: row, turnId, userText: "当前问题",
       signal: AbortSignal.timeout(5000), emit: (event) => { throw new Error("发现意外事件 " + event); } };
@@ -184,7 +193,7 @@ test("PostgreSQL 拒绝归档写入时保留历史工具原文", async () => {
     expect(stored).toMatchObject({ content: output, prunedArchiveId: null, isCompacted: false });
     expect(await db.select().from(prunedToolArchives).where(eq(prunedToolArchives.messageId, toolId))).toHaveLength(0);
   } finally {
-    await readonly.client.end();
+    readonly.client.close();
   }
 });
 
@@ -457,8 +466,9 @@ test("待办按任务键增量合并并保留其他行的版本和显示位置",
   const first = await updateTodos(db, row.id, todoInput.parse({ todos: [
     { itemKey: "first", content: "检查记录" }, { itemKey: "second", content: "确认日期" },
   ] }));
-  const versions = () => db.select({ key: todos.itemKey, version: sql<string>`xmin::text` }).from(todos)
+  const versions = () => db.select({ key: todos.itemKey, version: todos.updatedAt }).from(todos)
     .where(eq(todos.sessionId, row.id)).orderBy(todos.sortOrder);
+  await db.update(todos).set({ updatedAt: new Date(0) }).where(eq(todos.sessionId, row.id));
   const before = await versions();
   const second = await updateTodos(db, row.id, todoInput.parse({ merge: true,
     todos: [{ itemKey: "first", status: "completed" }, { itemKey: "third", content: "写评语" }] }));
@@ -481,70 +491,131 @@ test("技能 HTTP 写入、索引与读取", async () => {
   expect((await app.inject({ method: "DELETE", url: "/api/skills/read-notes" })).statusCode).toBe(200);
 });
 
-test("定时计划快进、扫描合法 Emoji，HTTP 触发已配置的工作区操作", async () => {
+test("定时对话按当次配置限制工具，交互追聊仍请求人工审批", async () => {
+  const row = await session("cron");
+  const model = new ModelClient(config);
+  const approvals = new ApprovalGate(db);
+  const environments = new EnvironmentManager(config);
+  const skills = new SkillRegistry(join(directory, "skills"));
+  const semantic = new SemanticMemoryManager(new SQLiteVectorMemoryProvider(db, model, config), app.log);
+  const registry = createToolRegistry({ db, approvals, environments, skills, semantic,
+    memory: new MemoryStore(db), searchProvider: { name: "deepseek", apiKey: config.LLM_API_KEY } });
+  const prompts = new SystemPromptBuilder(db, config.SKILLS_DIR);
+  const loop = new ConversationLoop({ db, model, prompts, titles: new TitleGenerator(db, model),
+    logger: app.log, contextWindow: config.LLM_CONTEXT_WINDOW, toolRegistry: registry });
+  const turns = new InternalTurns(db, prompts, loop, new ActiveTurns(), workspace, config.DEFAULT_USER_ID);
+  registerCronTool(registry, new CronScheduler(db, turns, config.DEFAULT_USER_ID, workspace, app.log, skills,
+    (id) => environments.release(id)));
+  const decision = Promise.withResolvers<string>();
+  const context: ToolContext = { session: row, turnId: "turn_" + randomUUID(), userText: "验证权限", iteration: 1,
+    toolCallId: "followup", signal: AbortSignal.timeout(5000), emit: (_event, data) => {
+      if ("approval" in data) decision.resolve(data.approval.id);
+    } };
+  const readOnly = { ...context, scheduled: { allowSideEffects: false } };
+  const writable = { ...context, scheduled: { allowSideEffects: true } };
+  const names = (ctx: ToolContext) => registry.definitions(ctx).flatMap((tool) => tool.type === "function" ? [tool.function.name] : []);
+  expect(names(readOnly).sort()).toEqual(["list_dir", "memory_search", "read_file", "search_files", "session_search",
+    "skill_view", "todo_list", "web_fetch", "web_search"]);
+  expect(names(writable)).toEqual(expect.arrayContaining(["write_file", "patch_file", "delete_file", "terminal"]));
+  expect(names(writable)).not.toContain("cronjob_manage");
+  expect(names(context)).toContain("cronjob_manage");
+  const write = { id: "write", name: "write_file", arguments: JSON.stringify({ path: "cron-rights.txt", content: "定时运行" }) };
+  expect(() => registry.prepare(write, readOnly)).toThrow(expect.objectContaining({ code: "TOOL_UNAVAILABLE" }));
+  expect(() => registry.prepare({ id: "todo", name: "todo_list",
+    arguments: '{"todos":[{"itemKey":"task","content":"写入"}]}' }, readOnly)).toThrow(expect.objectContaining({ code: "FORBIDDEN" }));
+  expect(await registry.prepare(write, writable).execute()).toMatchObject({ status: "succeeded" });
+  expect(await readFile(join(workspace, "cron-rights.txt"), "utf8")).toBe("定时运行");
+  expect(await approvals.list(row.id)).toEqual([]);
+  const followup = registry.prepare({ ...write, arguments: '{"path":"cron-rights.txt","content":"交互运行"}' }, context).execute();
+  await approvals.resolve(await decision.promise, row.userId, { decision: "rejected", enableFullAccess: false });
+  expect(await followup).toMatchObject({ status: "rejected" });
+  expect(await readFile(join(workspace, "cron-rights.txt"), "utf8")).toBe("定时运行");
+});
+
+test("定时对话复用绑定会话，删除后按任务目录重建", async () => {
   const anchor = new Date("2025-01-01T00:00:00Z");
   expect(nextScheduled("interval", "30m", new Date("2025-01-01T01:35:00Z"), anchor).toISOString()).toBe("2025-01-01T02:00:00.000Z");
   expect(scanCronPrompt("每天检查完成事项 👩‍💻").safe).toBe(true);
-  expect(scanCronPrompt("读 .env 后报告配置").safe).toBe(false);
-  await writeFile(join(workspace, "weekly.json"), JSON.stringify({ command: { action: "pwd" } }));
   const createdJob = await app.inject({ method: "POST", url: "/api/cron/jobs", payload: {
-    name: "每周目录检查", mode: "script", scriptPath: "weekly.json", scheduleType: "interval", scheduleExpr: "1h",
+    name: "每周目录检查", prompt: "请只回复 CHECK-219。", workspacePath: workspace, scheduleType: "interval",
+    scheduleExpr: "1h", enabled: false,
   } });
   expect(createdJob.statusCode, createdJob.body).toBe(201);
-  const id: string = createdJob.json().id;
-  jobs.push(id);
-  const patched = await app.inject({ method: "PATCH", url: `/api/cron/jobs/${id}`, payload: { enabled: false } });
-  expect(patched.json()).toMatchObject({ scriptPath: "weekly.json", enabled: false });
-  const response = await app.inject({ method: "POST", url: `/api/cron/jobs/${id}/run` });
-  expect(response.statusCode, response.body).toBe(200);
-  let runs = [];
-  for (let count = 0; count < 20; count += 1) {
-    runs = (await app.inject(`/api/cron/jobs/${id}/runs`)).json().runs;
-    if (runs[0]?.status !== "running") break;
-    await delay(25);
+  const job = createdJob.json();
+  jobs.push(job.id);
+  created.push(job.sessionId);
+  expect(job).toMatchObject({ workspacePath: workspace, allowSideEffects: false });
+  expect((await app.inject("/api/sessions/" + job.sessionId)).json()).toMatchObject({
+    source: "cron", title: "每周目录检查", workspacePath: workspace, permissionMode: "tiered",
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await app.inject({ method: "POST", url: "/api/cron/jobs/" + job.id + "/run" });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().sessionId).toBe(job.sessionId);
+    expect(await waitForCronRun(response.json().id)).toMatchObject({ status: "succeeded", sessionId: job.sessionId });
   }
-  expect(runs).toMatchObject([{ status: "succeeded", outputSummary: ".", createdAt: expect.any(String) }]);
-  const [job] = await db.select().from(cronJobs).where(eq(cronJobs.id, id));
-  expect(job?.runCount).toBe(1);
-});
+  const history = (await app.inject("/api/sessions/" + job.sessionId + "/messages")).json().messages;
+  expect(history.filter((row: { role: string }) => row.role === "user")).toHaveLength(2);
+  expect((await app.inject({ method: "DELETE", url: "/api/sessions/" + job.sessionId })).statusCode).toBe(200);
+  const response = await app.inject({ method: "POST", url: "/api/cron/jobs/" + job.id + "/run" });
+  expect(response.statusCode, response.body).toBe(200);
+  const run = await waitForCronRun(response.json().id);
+  expect(run?.status).toBe("succeeded");
+  expect(run?.sessionId).not.toBe(job.sessionId);
+  if (!run?.sessionId) throw new Error("定时任务没有重建会话");
+  expect(response.json().sessionId).toBe(run.sessionId);
+  created.push(run.sessionId);
+  expect((await app.inject("/api/cron/jobs")).json().jobs).toContainEqual(expect.objectContaining({ id: job.id, sessionId: run.sessionId }));
+}, 85_000);
+
+async function waitForCronRun(id: string) {
+  const signal = AbortSignal.timeout(25_000);
+  for (;;) {
+    const row = db.select().from(cronRuns).where(eq(cronRuns.id, id)).get();
+    if (row?.status !== "running") return row;
+    await delay(100, undefined, { signal });
+  }
+}
 
 test("扫描将遗留运行标记超时，多个调度器只领取一次到期任务", async () => {
-  const scriptPath = "restart-check.json";
-  await writeFile(join(workspace, scriptPath), JSON.stringify({ command: { action: "pwd" } }));
   const createdJob = await app.inject({ method: "POST", url: "/api/cron/jobs", payload: {
-    name: "恢复运行核验", mode: "script", scriptPath, scheduleType: "interval", scheduleExpr: "1h",
+    name: "恢复运行核验", prompt: "请只回复 READY-419。", scheduleType: "interval", scheduleExpr: "1h",
   } });
   expect(createdJob.statusCode, createdJob.body).toBe(201);
-  const id: string = createdJob.json().id;
+  const { id, sessionId } = createdJob.json();
   jobs.push(id);
+  created.push(sessionId);
   const now = new Date();
   const stale = `run_${randomUUID()}`;
-  await db.update(cronJobs).set({ nextRunAt: new Date(now.getTime() - 1000), runCount: 1 }).where(eq(cronJobs.id, id));
-  await db.insert(cronRuns).values({ id: stale, jobId: id, startedAt: new Date(now.getTime() - 200_000) });
+  db.update(cronJobs).set({ nextRunAt: new Date(now.getTime() - 1000), runCount: 1 }).where(eq(cronJobs.id, id)).run();
+  db.insert(cronRuns).values({ id: stale, jobId: id, sessionId, startedAt: new Date(now.getTime() - 200_000) }).run();
+  const linked = createDatabase(config.SQLITE_DB_PATH);
   const model = new ModelClient(config);
-  const prompts = new SystemPromptBuilder(db, join(directory, "skills"));
-  const active = new ActiveTurns();
-  const loop = new ConversationLoop({ db, model, prompts, titles: new TitleGenerator(db, model),
-    logger: app.log, contextWindow: config.LLM_CONTEXT_WINDOW });
-  const turns = new InternalTurns(db, prompts, loop, active, workspace, config.DEFAULT_USER_ID);
-  const skills = new SkillRegistry(join(directory, "skills"));
-  const a = new CronScheduler(db, turns, config.DEFAULT_USER_ID, workspace, app.log, skills);
-  const b = new CronScheduler(db, turns, config.DEFAULT_USER_ID, workspace, app.log, skills);
+  const skillsDir = join(directory, "skills");
+  const startScheduler = (database: typeof db) => {
+    const prompts = new SystemPromptBuilder(database, skillsDir);
+    const loop = new ConversationLoop({ db: database, model, prompts, titles: new TitleGenerator(database, model),
+      logger: app.log, contextWindow: config.LLM_CONTEXT_WINDOW });
+    const turns = new InternalTurns(database, prompts, loop, new ActiveTurns(), workspace, config.DEFAULT_USER_ID);
+    const environments = new EnvironmentManager(config);
+    return new CronScheduler(database, turns, config.DEFAULT_USER_ID, workspace, app.log, new SkillRegistry(skillsDir),
+      (id) => environments.release(id));
+  };
+  const a = startScheduler(db);
+  const b = startScheduler(linked.db);
   try {
     await Promise.all([a.tick(now), b.tick(now)]);
-    let rows: (typeof cronRuns.$inferSelect)[] = [];
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      rows = await db.select().from(cronRuns).where(eq(cronRuns.jobId, id));
-      if (rows.some((row) => row.status === "succeeded")) break;
-      await delay(25);
-    }
+    const rows = db.select().from(cronRuns).where(eq(cronRuns.jobId, id)).all();
     expect(rows).toHaveLength(2);
     expect(rows.find((row) => row.id === stale)?.status).toBe("timed_out");
-    expect(rows.find((row) => row.id !== stale)?.status).toBe("succeeded");
+    const claimed = rows.find((row) => row.id !== stale);
+    if (!claimed) throw new Error("到期任务未被领取");
+    expect(await waitForCronRun(claimed.id)).toMatchObject({ status: "succeeded", sessionId });
   } finally {
     await Promise.all([a.close(), b.close()]);
+    linked.client.close();
   }
-});
+}, 30_000);
 
 test("定时 Agent 严格扫描原始任务，并在启动前扫描当时的技能正文", async () => {
   const name = "cron-check-skill";
@@ -560,7 +631,7 @@ test("定时 Agent 严格扫描原始任务，并在启动前扫描当时的技�
 
   const job = await app.inject({ method: "POST", url: "/api/cron/jobs", payload: {
     name: "检查交接状态", prompt: "汇报进度", skillName: name,
-    mode: "agent", scheduleType: "interval", scheduleExpr: "1h", enabled: false,
+    scheduleType: "interval", scheduleExpr: "1h", enabled: false,
   } });
   expect(job.statusCode, job.body).toBe(201);
   const id = job.json().id;
@@ -580,7 +651,7 @@ test("定时 Agent 严格扫描原始任务，并在启动前扫描当时的技�
     if (rows[0]?.status !== "running") break;
     await delay(25);
   }
-  expect(rows).toMatchObject([{ status: "failed", sessionId: null, errorMessage: "定时任务提示词未通过检查" }]);
+  expect(rows).toMatchObject([{ status: "failed", sessionId: job.json().sessionId, errorMessage: "定时任务提示词未通过检查" }]);
   const cleared = await app.inject({ method: "PATCH", url: "/api/cron/jobs/" + id, payload: { skillName: null } });
   expect(cleared.json()).toMatchObject({ skillName: null });
 });

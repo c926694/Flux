@@ -22,6 +22,7 @@ export type TurnInput = {
   userText: string;
   maxIterations: number;
   signal: AbortSignal;
+  scheduled?: { allowSideEffects: boolean };
 };
 
 export type TurnContext = {
@@ -30,6 +31,7 @@ export type TurnContext = {
   userText: string;
   signal: AbortSignal;
   emit: EmitTurnEvent;
+  scheduled?: TurnInput["scheduled"];
 };
 
 export type ToolContext = TurnContext & { iteration: number; toolCallId: string };
@@ -88,7 +90,7 @@ export class ConversationLoop {
   async run(input: TurnInput, session: Session, turnId: string, emit: EmitTurnEvent) {
     const trace = new TraceRecorder(this.deps.db, input.sessionId, turnId);
     const context: TurnContext = {
-      session, turnId, userText: input.userText, signal: input.signal,
+      session, turnId, userText: input.userText, signal: input.signal, scheduled: input.scheduled,
       emit: (name, payload) => {
         if (name === "approval_required" || name === "approval_resolved") trace.record("approval", payload);
         if (name === "context_pruned" || name === "context_compressed") trace.record(name, payload);
