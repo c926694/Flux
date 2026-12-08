@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -26,7 +26,7 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
   );
 }
 
-function CodeBlockWrapper({ children }: { children: React.ReactNode }) {
+function CodeBlockWrapper({ children }: { children: ReactNode }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -42,11 +42,11 @@ function CodeBlockWrapper({ children }: { children: React.ReactNode }) {
       <button
         type="button"
         onClick={handleCopy}
-        className="absolute right-2.5 top-2.5 flex items-center gap-1 rounded-md border border-[#2a3245] bg-[#141926]/90 px-2 py-1 text-[11px] text-zinc-400 opacity-0 transition-opacity hover:border-sky-500/40 hover:text-zinc-100 group-hover:opacity-100"
+        className="flux-btn-secondary absolute right-2 top-2 flex items-center gap-1 px-2 py-1 text-[11px] opacity-0 transition-opacity group-hover:opacity-100"
       >
         {copied ? (
           <>
-            <Check className="h-3 w-3 text-emerald-400" />
+            <Check className="h-3 w-3" style={{ color: "var(--success)" }} />
             <span>已复制</span>
           </>
         ) : (
@@ -61,12 +61,12 @@ function CodeBlockWrapper({ children }: { children: React.ReactNode }) {
   );
 }
 
-function extractText(node: React.ReactNode): string {
+function extractText(node: ReactNode): string {
   if (typeof node === "string") return node;
   if (typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(extractText).join("");
   if (node && typeof node === "object" && "props" in node) {
-    const props = (node as { props?: { children?: React.ReactNode } }).props;
+    const props = (node as { props?: { children?: ReactNode } }).props;
     return extractText(props?.children);
   }
   return "";

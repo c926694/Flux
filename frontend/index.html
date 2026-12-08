@@ -1,11 +1,22 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Flux — Autonomous Agent Workspace</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("flux-theme");
+          const preferDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          const resolved = saved === "light" || saved === "dark" ? saved : (preferDark ? "dark" : "light");
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.classList.toggle("dark", resolved === "dark");
+        } catch {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#0b0d12] text-zinc-100 antialiased selection:bg-sky-500/30 selection:text-sky-100">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

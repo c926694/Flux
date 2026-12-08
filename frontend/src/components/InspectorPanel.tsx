@@ -11,7 +11,6 @@ import {
   Loader2,
   X,
   XCircle,
-  Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import type { SessionDTO } from "../api/types";
@@ -45,8 +44,15 @@ export function InspectorPanel({ session }: InspectorPanelProps) {
 
   if (!session) {
     return (
-      <aside className="flex w-76 shrink-0 flex-col border-l border-[#1d2232] bg-[#0f131c] p-4 text-xs text-zinc-500">
-        请选择或新建一个会话以查看工作区与上下文指标。
+      <aside
+        className="flex w-[288px] shrink-0 flex-col border-l p-5 text-xs"
+        style={{
+          backgroundColor: "var(--bg-sidebar)",
+          borderColor: "var(--border-subtle)",
+          color: "var(--text-muted)",
+        }}
+      >
+        选择或新建一个会话后查看上下文指标、待办与工作区文件。
       </aside>
     );
   }
@@ -70,80 +76,121 @@ export function InspectorPanel({ session }: InspectorPanelProps) {
   const entries = filesQuery.data?.entries ?? [];
 
   return (
-    <aside className="flex w-80 shrink-0 flex-col divide-y divide-[#1d2232] overflow-y-auto border-l border-[#1d2232] bg-[#0f131c]">
-      {/* 1. Token 与 Prefix Cache 仪表盘 */}
-      <section className="p-3.5">
-        <div className="mb-2.5 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-            <Gauge className="h-3.5 w-3.5 text-sky-400" />
-            上下文与缓存仪表盘
+    <aside
+      className="flex w-[288px] shrink-0 flex-col divide-y overflow-y-auto border-l"
+      style={{
+        backgroundColor: "var(--bg-sidebar)",
+        borderColor: "var(--border-subtle)",
+      }}
+    >
+      {/* 1. 上下文与缓存指标 */}
+      <section className="p-4" style={{ borderColor: "var(--border-subtle)" }}>
+        <div className="mb-3 flex items-center justify-between">
+          <span
+            className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <Gauge className="h-3.5 w-3.5" />
+            上下文与缓存
           </span>
-          <span className="font-mono text-[11px] text-zinc-400">{contextPercent}%</span>
+          <span className="font-mono text-xs font-medium tabular-nums">
+            {contextPercent}%
+          </span>
         </div>
 
-        {/* 进度条 + 75% 压缩阈值标线 */}
-        <div className="relative h-2 w-full overflow-hidden rounded-full bg-[#1a2030]">
+        <div
+          className="relative h-1.5 w-full overflow-hidden rounded-full"
+          style={{ backgroundColor: "var(--bg-active)" }}
+        >
           <div
-            className={[
-              "h-full transition-all duration-300",
-              contextPercent >= 75
-                ? "bg-amber-400"
-                : contextPercent >= 50
-                  ? "bg-sky-400"
-                  : "bg-emerald-400",
-            ].join(" ")}
-            style={{ width: `${contextPercent}%` }}
+            className="h-full rounded-full transition-all duration-300"
+            style={{
+              width: `${contextPercent}%`,
+              backgroundColor:
+                contextPercent >= 75 ? "var(--warning)" : "var(--text-primary)",
+            }}
           />
           <div
             title="75% 自动压缩触发线"
-            className="absolute top-0 h-full w-0.5 bg-amber-500/80"
-            style={{ left: "75%" }}
+            className="absolute top-0 h-full w-px"
+            style={{ left: "75%", backgroundColor: "var(--text-muted)" }}
           />
         </div>
 
-        <div className="mt-1.5 flex justify-between font-mono text-[10px] text-zinc-500">
-          <span>估算 {usedContext.toLocaleString()} tok</span>
+        <div
+          className="mt-1.5 flex justify-between font-mono text-[10.5px] tabular-nums"
+          style={{ color: "var(--text-muted)" }}
+        >
+          <span>{usedContext.toLocaleString()} tok</span>
           <span>窗口 {Math.round(contextWindow / 1024)}K</span>
         </div>
 
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <div className="rounded-lg border border-[#1f2637] bg-[#131826] p-2">
-            <div className="flex items-center gap-1 text-[10px] text-zinc-400">
-              <Zap className="h-3 w-3 text-emerald-400" />
-              Cache 命中率
-            </div>
-            <div className="mt-0.5 font-mono text-sm font-semibold text-emerald-300">
+        <dl
+          className="mt-3.5 grid grid-cols-2 gap-x-3 gap-y-2.5 border-t pt-3 text-xs"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <div>
+            <dt className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              缓存命中率
+            </dt>
+            <dd
+              className="mt-0.5 font-mono text-sm font-semibold tabular-nums"
+              style={{ color: cacheHitRate > 0 ? "var(--success)" : "var(--text-primary)" }}
+            >
               {cacheHitRate}%
-            </div>
-            <div className="font-mono text-[10px] text-zinc-500">
-              {session.totalCachedTokens.toLocaleString()} cached
-            </div>
+            </dd>
           </div>
-
-          <div className="rounded-lg border border-[#1f2637] bg-[#131826] p-2">
-            <div className="text-[10px] text-zinc-400">累计消耗 / 压缩</div>
-            <div className="mt-0.5 font-mono text-xs font-medium text-zinc-200">
-              In {session.totalInputTokens.toLocaleString()}
-            </div>
-            <div className="font-mono text-[10px] text-zinc-500">
-              Out {session.totalOutputTokens.toLocaleString()} · 压缩 {session.compressionCount} 次
-            </div>
+          <div>
+            <dt className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              命中 Token
+            </dt>
+            <dd className="mt-0.5 font-mono text-sm font-medium tabular-nums">
+              {session.totalCachedTokens.toLocaleString()}
+            </dd>
           </div>
-        </div>
+          <div>
+            <dt className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              累计输入 / 输出
+            </dt>
+            <dd
+              className="mt-0.5 font-mono text-[11px] tabular-nums"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {session.totalInputTokens.toLocaleString()} / {session.totalOutputTokens.toLocaleString()}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              压缩次数
+            </dt>
+            <dd
+              className="mt-0.5 font-mono text-[11px] tabular-nums"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {session.compressionCount} 次
+            </dd>
+          </div>
+        </dl>
       </section>
 
       {/* 2. 会话待办清单 */}
-      <section className="p-3.5">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-            <ListTodo className="h-3.5 w-3.5 text-indigo-400" />
-            会话待办 ({todos.length})
+      <section className="p-4" style={{ borderColor: "var(--border-subtle)" }}>
+        <div className="mb-2.5 flex items-center justify-between">
+          <span
+            className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <ListTodo className="h-3.5 w-3.5" />
+            会话待办
+          </span>
+          <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+            {todos.length}
           </span>
         </div>
 
         {todos.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-[#232a3c] px-2.5 py-3 text-center text-[11px] text-zinc-500">
-            暂无待办条目（Agent 调用 todo_list 后实时同步）
+          <div className="py-2 text-xs" style={{ color: "var(--text-muted)" }}>
+            暂无待办条目
           </div>
         ) : (
           <ul className="space-y-1.5">
@@ -156,25 +203,26 @@ export function InspectorPanel({ session }: InspectorPanelProps) {
                     : item.status === "cancelled"
                       ? XCircle
                       : Circle;
-              const iconClass =
+              const color =
                 item.status === "completed"
-                  ? "text-emerald-400"
+                  ? "var(--success)"
                   : item.status === "in_progress"
-                    ? "text-sky-400 animate-spin"
-                    : item.status === "cancelled"
-                      ? "text-zinc-500"
-                      : "text-zinc-400";
+                    ? "var(--brand)"
+                    : "var(--text-muted)";
               return (
                 <li
                   key={item.id}
-                  className="flex items-start gap-2 rounded-lg border border-[#1c2232] bg-[#131824] px-2.5 py-1.5 text-xs"
+                  className="flex items-start gap-2 rounded-md px-1.5 py-1 text-xs"
                 >
-                  <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${iconClass}`} />
+                  <Icon
+                    className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${item.status === "in_progress" ? "animate-spin" : ""}`}
+                    style={{ color }}
+                  />
                   <span
                     className={
                       item.status === "completed" || item.status === "cancelled"
-                        ? "text-zinc-500 line-through"
-                        : "text-zinc-200"
+                        ? "line-through opacity-60"
+                        : ""
                     }
                   >
                     {item.content}
@@ -186,18 +234,21 @@ export function InspectorPanel({ session }: InspectorPanelProps) {
         )}
       </section>
 
-      {/* 3. 工作区文件浏览器 */}
-      <section className="flex min-h-0 flex-1 flex-col p-3.5">
+      {/* 3. 工作区文件树 */}
+      <section className="flex min-h-0 flex-1 flex-col p-4" style={{ borderColor: "var(--border-subtle)" }}>
         <div className="mb-2 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-            <Folder className="h-3.5 w-3.5 text-amber-400" />
+          <span
+            className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <Folder className="h-3.5 w-3.5" />
             工作区文件
           </span>
           {currentDir !== "." && (
             <button
               type="button"
               onClick={goParentDir}
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-[#1a2030] hover:text-zinc-100"
+              className="flux-btn-ghost flex items-center gap-1 px-1.5 py-0.5 text-[11px]"
             >
               <CornerLeftUp className="h-3 w-3" />
               上级
@@ -205,64 +256,93 @@ export function InspectorPanel({ session }: InspectorPanelProps) {
           )}
         </div>
 
-        <div className="mb-2 truncate rounded bg-[#141926] px-2 py-1 font-mono text-[10px] text-zinc-400">
+        <div
+          className="mb-2 truncate rounded-md px-2 py-1 font-mono text-[10.5px]"
+          style={{
+            backgroundColor: "var(--bg-subtle)",
+            color: "var(--text-muted)",
+          }}
+        >
           {currentDir}
         </div>
 
         <div className="space-y-0.5">
           {entries.length === 0 ? (
-            <div className="py-3 text-center text-[11px] text-zinc-500">当前目录为空</div>
+            <div className="py-3 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+              当前目录为空
+            </div>
           ) : (
-            entries.map((entry) => (
-              <button
-                key={entry.path}
-                type="button"
-                onClick={() => {
-                  if (entry.type === "directory") {
-                    setCurrentDir(entry.path);
-                    setPreviewPath(null);
-                  } else {
-                    setPreviewPath(entry.path);
-                  }
-                }}
-                className={[
-                  "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors",
-                  previewPath === entry.path
-                    ? "bg-sky-500/15 text-sky-300"
-                    : "text-zinc-300 hover:bg-[#171d2c]",
-                ].join(" ")}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {entry.type === "directory" ? (
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/90" />
-                  ) : (
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                  )}
-                  <span className="truncate font-mono text-[11px]">{entry.name}</span>
-                </span>
-                {entry.type === "file" && (
-                  <span className="shrink-0 font-mono text-[10px] text-zinc-500">
-                    {entry.size < 1024 ? `${entry.size}B` : `${(entry.size / 1024).toFixed(1)}K`}
+            entries.map((entry) => {
+              const selected = previewPath === entry.path;
+              return (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => {
+                    if (entry.type === "directory") {
+                      setCurrentDir(entry.path);
+                      setPreviewPath(null);
+                    } else {
+                      setPreviewPath(entry.path);
+                    }
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors"
+                  style={{
+                    backgroundColor: selected ? "var(--bg-active)" : "transparent",
+                    color: selected ? "var(--text-primary)" : "var(--text-secondary)",
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {entry.type === "directory" ? (
+                      <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                    ) : (
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                    )}
+                    <span className="truncate font-mono text-[11.5px]">{entry.name}</span>
                   </span>
-                )}
-              </button>
-            ))
+                  {entry.type === "file" && (
+                    <span
+                      className="shrink-0 font-mono text-[10px] tabular-nums"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {entry.size < 1024 ? `${entry.size}B` : `${(entry.size / 1024).toFixed(1)}K`}
+                    </span>
+                  )}
+                </button>
+              );
+            })
           )}
         </div>
 
         {previewPath && (
-          <div className="mt-3 overflow-hidden rounded-lg border border-[#242c3e] bg-[#0a0d14]">
-            <div className="flex items-center justify-between border-b border-[#1c2233] px-2.5 py-1.5">
-              <span className="truncate font-mono text-[11px] text-sky-300">{previewPath}</span>
+          <div
+            className="mt-3 overflow-hidden rounded-lg border"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-default)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-2.5 py-1.5"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <span className="truncate font-mono text-[11px] font-medium">{previewPath}</span>
               <button
                 type="button"
+                aria-label="关闭文件预览"
                 onClick={() => setPreviewPath(null)}
-                className="text-zinc-500 hover:text-zinc-200"
+                className="flux-btn-ghost p-0.5"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <pre className="max-h-56 overflow-auto p-2.5 font-mono text-[11px] text-zinc-300">
+            <pre
+              className="max-h-56 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed"
+              style={{
+                backgroundColor: "var(--bg-code)",
+                color: "var(--text-primary)",
+              }}
+            >
               {previewQuery.isLoading
                 ? "读取中..."
                 : previewQuery.data?.content ?? "无法读取文件内容"}

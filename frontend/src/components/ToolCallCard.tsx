@@ -1,15 +1,14 @@
 import { useState } from "react";
 import {
   Archive,
-  CheckCircle2,
+  Check,
   ChevronDown,
   ChevronRight,
-  Clock,
   Loader2,
   ShieldAlert,
   Terminal,
   Wrench,
-  XCircle,
+  X,
 } from "lucide-react";
 import { api } from "../api/client";
 import type { RiskLevel } from "../api/types";
@@ -55,86 +54,120 @@ export function ToolCallCard({ tool }: ToolCallCardProps) {
     tool.status === "running"
       ? Loader2
       : tool.status === "succeeded"
-        ? CheckCircle2
+        ? Check
         : tool.status === "rejected"
           ? ShieldAlert
-          : XCircle;
+          : X;
 
   const statusColor =
     tool.status === "running"
-      ? "text-sky-400 animate-spin"
+      ? "var(--brand)"
       : tool.status === "succeeded"
-        ? "text-emerald-400"
+        ? "var(--success)"
         : tool.status === "rejected"
-          ? "text-amber-400"
-          : "text-rose-400";
+          ? "var(--warning)"
+          : "var(--danger)";
 
   return (
-    <div className="my-2 overflow-hidden rounded-xl border border-[#22293a] bg-[#121622]">
+    <div
+      className="my-1.5 overflow-hidden rounded-lg border"
+      style={{
+        backgroundColor: "var(--bg-surface)",
+        borderColor: "var(--border-subtle)",
+      }}
+    >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[#171d2c]"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors"
+        onMouseEnter={(e) => {
+          e.currentTarget.style.backgroundColor = "var(--bg-subtle)";
+        }}
+        onMouseLeave={(e) => {
+          e.currentTarget.style.backgroundColor = "transparent";
+        }}
       >
         <div className="flex min-w-0 items-center gap-2">
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
           )}
           {tool.toolName === "terminal" ? (
-            <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            <Terminal className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
           ) : (
-            <Wrench className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <Wrench className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
           )}
-          <span className="truncate font-mono text-xs font-medium text-zinc-200">
-            {tool.toolName}
-          </span>
+          <span className="truncate font-mono text-xs font-medium">{tool.toolName}</span>
+
           {tool.riskLevel && tool.riskLevel !== "safe" && (
             <span
-              className={[
-                "rounded px-1.5 py-0.5 font-mono text-[10px]",
-                tool.riskLevel === "high"
-                  ? "bg-rose-500/15 text-rose-300"
-                  : "bg-amber-500/15 text-amber-300",
-              ].join(" ")}
+              className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+              style={{
+                backgroundColor: tool.riskLevel === "high" ? "var(--danger-soft)" : "var(--warning-soft)",
+                color: tool.riskLevel === "high" ? "var(--danger)" : "var(--warning)",
+              }}
             >
               {tool.riskLevel}
             </span>
           )}
+
           {tool.prunedArchiveId && (
-            <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300">
-              已剪枝归档
+            <span
+              className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              已归档
             </span>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2">
           {tool.durationMs !== undefined && (
-            <span className="flex items-center gap-1 font-mono text-[11px] text-zinc-500">
-              <Clock className="h-3 w-3" />
+            <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
               {tool.durationMs}ms
             </span>
           )}
-          <StatusIcon className={`h-4 w-4 ${statusColor}`} />
+          <StatusIcon
+            className={`h-3.5 w-3.5 ${tool.status === "running" ? "animate-spin" : ""}`}
+            style={{ color: statusColor }}
+          />
         </div>
       </button>
 
       {expanded && (
-        <div className="space-y-2.5 border-t border-[#1e2435] bg-[#0e121b] p-3 text-xs">
-          <div>
-            <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+        <div
+          className="divide-y border-t text-xs"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-code)",
+          }}
+        >
+          <div className="p-3" style={{ borderColor: "var(--border-subtle)" }}>
+            <div
+              className="mb-1.5 font-mono text-[10px] uppercase tracking-wider"
+              style={{ color: "var(--text-muted)" }}
+            >
               Arguments
             </div>
-            <pre className="max-h-48 overflow-auto rounded-lg border border-[#1e2435] bg-[#090c12] p-2.5 font-mono text-[11px] text-zinc-300">
+            <pre
+              className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed"
+              style={{ color: "var(--text-secondary)" }}
+            >
               {formattedArgs}
             </pre>
           </div>
 
           {(tool.output !== undefined || archiveText !== null) && (
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+            <div className="p-3" style={{ borderColor: "var(--border-subtle)" }}>
+              <div className="mb-1.5 flex items-center justify-between">
+                <span
+                  className="font-mono text-[10px] uppercase tracking-wider"
+                  style={{ color: "var(--text-muted)" }}
+                >
                   {archiveText !== null ? "Raw Archived Output" : "Output"}
                 </span>
                 {tool.prunedArchiveId && archiveText === null && (
@@ -142,14 +175,17 @@ export function ToolCallCard({ tool }: ToolCallCardProps) {
                     type="button"
                     onClick={() => void handleLoadArchive()}
                     disabled={loadingArchive}
-                    className="flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] text-violet-300 hover:bg-violet-500/20 disabled:opacity-50"
+                    className="flux-btn-secondary flex items-center gap-1 px-2 py-0.5 text-[11px] disabled:opacity-50"
                   >
                     <Archive className="h-3 w-3" />
-                    {loadingArchive ? "加载中..." : "查看完整归档原文"}
+                    {loadingArchive ? "加载中..." : "查看完整归档"}
                   </button>
                 )}
               </div>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[#1e2435] bg-[#090c12] p-2.5 font-mono text-[11px] text-zinc-300">
+              <pre
+                className="max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed"
+                style={{ color: "var(--text-primary)" }}
+              >
                 {archiveText ?? tool.output}
               </pre>
             </div>
