@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: flux-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: flux
+      POSTGRES_PASSWORD: flux
+      POSTGRES_DB: flux
+    ports:
+      - "5439:5432"
+    volumes:
+      - flux_pgdata:/var/lib/postgresql/data
+      - ./init-extensions.sql:/docker-entrypoint-initdb.d/01-init-extensions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flux -d flux"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: flux-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      PORT: "3010"
+      HOST: "0.0.0.0"
+      DATABASE_URL: "postgres://flux:flux@postgres:5432/flux"
+      DEFAULT_WORKSPACE_PATH: "/workspace-data/default"
+      SKILLS_DIR: "/app/skills"
+    ports:
+      - "3010:3010"
+    volumes:
+      - ../workspace-data:/workspace-data
+      - ../skills:/app/skills
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: flux-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3020:80"
+
+volumes:
+  flux_pgdata:

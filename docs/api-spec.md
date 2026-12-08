@@ -1,0 +1,445 @@
+# Flux 前后端 HTTP 与 SSE 接口规范
+
+本文档定义 Flux 后端（Fastify，默认端口 `3010`）与前端（React + Vite）之间的全部接口路径、请求参数、响应数据结构、错误格式以及 SSE 事件格式。
+
+## 1. 通用约定
+
+- 基础前缀：`/api`
+- 请求与响应编码：`application/json; charset=utf-8`（SSE 接口响应头为 `text/event-stream; charset=utf-8`）
+- 时间格式：ISO 8601 UTC 字符串（例如 `2026-12-08T12:00:00.000Z`）
+- 统一错误响应结构：
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "错误详情说明",
+    "details": {}
+  }
+}
+```
+
+常用错误码：`VALIDATION_ERROR`（400）、`NOT_FOUND`（404）、`CONFLICT`（409）、`PROMPT_SECURITY_BLOCKED`（422）、`APPROVAL_EXPIRED`（408）、`INTERNAL_ERROR`（500）。
+
+---
+
+## 2. 健康检查与系统状态
+
+### `GET /api/health`
+返回服务状态、数据库连接状态、当前主模型配置与执行环境模式。
+
+```json
+{
+  "status": "ok",
+  "database": "connected",
+  "model": "deepseek-flash",
+  "auxModel": "deepseek-flash",
+  "contextWindow": 131072,
+  "executionEnv": "local",
+  "memoryCircuitBreaker": {
+    "state": "closed",
+    "consecutiveTimeouts": 0,
+    "inFlight": 0
+  }
+}
+```
+
+---
+
+## 3. 会话与消息管理
+
+### `POST /api/sessions`
+创建新会话。
+- 请求体：
+```json
+{
+  "title": "可选标题",
+  "workspacePath": "可选绝对或相对路径，默认使用服务配置 DEFAULT_WORKSPACE_PATH",
+  "permissionMode": "tiered",
+  "source": "web"
+}
+```
+- 响应（201）：返回 `SessionDTO`。
+
+### `GET /api/sessions`
+列出当前用户的会话（按 `updatedAt` 倒序）。
+- Query 参数：`limit`（默认 50）、`source`（可选：`web` | `cron` | `subagent` | `eval`）、`includeCron`（默认 `true`）。
+- 响应（200）：`{ "sessions": SessionDTO[] }`
+
+### `GET /api/sessions/:id`
+返回单个 `SessionDTO`（含当前冻结的 `systemPromptHash` 与完整 `systemPrompt` 预览及 `snapshotMemory`）。
+
+### `PATCH /api/sessions/:id`
+更新会话标题或权限模式。
+- 请求体：`{ "title"?: string, "permissionMode"?: "tiered" | "full_access" }`
+- 响应（200）：返回更新后的 `SessionDTO`。
+
+### `DELETE /api/sessions/:id`
+删除会话并清理其关联的沙箱容器或运行环境状态。
+- 响应（200）：`{ "deleted": true, "id": "..." }`
+
+### `SessionDTO` 结构
+```ts
+interface SessionDTO {
+  id: string;
+  userId: string;
+  lineageRootId: string;
+  parentSessionId: string | null;
+  source: "web" | "cron" | "subagent" | "eval";
+  title: string;
+  workspacePath: string;
+  permissionMode: "tiered" | "full_access";
+  systemPromptHash: string | null;
+  compressionCount: number;
+  compressionCooldownUntil: string | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  contextWindow: number;
+  estimatedContextTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+### `GET /api/sessions/:id/messages`
+获取会话全部消息与剪枝/检查点信息。
+- Query 参数：`includeCompacted`（默认 `true`）
+- 响应（200）：`{ "messages": MessageDTO[] }`
+
+```ts
+interface MessageDTO {
+  id: string;
+  sessionId: string;
+  turnId: string;
+  seq: number;
+  role: "user" | "assistant" | "tool";
+  content: string;
+  toolName: string | null;
+  toolCallId: string | null;
+  toolCalls: Array<{
+    id: string;
+    name: string;
+    arguments: string;
+  }> | null;
+  prunedArchiveId: string | null;
+  isCompacted: boolean;
+  isCheckpoint: boolean;
+  createdAt: string;
+}
+```
+
+### `GET /api/archives/:archiveId`
+按需查看剪枝前的完整工具输出原文。
+- 响应（200）：
+```json
+{
+  "id": "arch_...",
+  "sessionId": "sess_...",
+  "messageId": "msg_...",
+  "toolName": "terminal",
+  "rawOutput": "...",
+  "charCount": 18240,
+  "createdAt": "2026-12-08T12:00:00.000Z"
+}
+```
+
+---
+
+## 4. 流式对话执行（SSE）与中断
+
+### `POST /api/sessions/:id/turns`
+发起单轮对话，响应以 `text/event-stream` 推送事件帧。
+- 请求体：
+```json
+{
+  "content": "用户输入正文",
+  "maxIterations": 16
+}
+```
+- SSE 帧格式：每条事件由 `event: <type>\ndata: <json>\n\n` 组成。
+- 标准事件集合：
+  1. `turn_start`：`{ "turnId": string, "sessionId": string, "userMessageId": string, "systemPromptHash": string }`
+  2. `memory_recalled`：`{ "turnId": string, "count": number, "items": Array<{ "id": string, "factText": string, "score": number }> }`
+  3. `context_pruned`：`{ "turnId": string, "prunedCount": number, "savedChars": number, "archiveIds": string[] }`
+  4. `context_compressed`：`{ "turnId": string, "checkpointMessageId": string, "beforeTokens": number, "afterTokens": number, "compactedMessageCount": number, "compressionCount": number, "summaryPreview": string }`
+  5. `text_delta`：`{ "turnId": string, "iteration": number, "delta": string }`
+  6. `tool_start`：`{ "turnId": string, "iteration": number, "toolCallId": string, "toolName": string, "arguments": Record<string, unknown>, "riskLevel": "safe" | "medium" | "high" }`
+  7. `approval_required`：`{ "turnId": string, "approval": ToolApprovalDTO }`
+  8. `approval_resolved`：`{ "turnId": string, "approval": ToolApprovalDTO }`
+  9. `tool_end`：`{ "turnId": string, "iteration": number, "toolCallId": string, "toolName": string, "status": "succeeded" | "failed" | "rejected", "outputPreview": string, "durationMs": number }`
+  10. `usage_update`：`{ "turnId": string, "iteration": number, "inputTokens": number, "outputTokens": number, "cachedTokens": number, "totalInputTokens": number, "totalOutputTokens": number, "totalCachedTokens": number, "estimatedContextTokens": number, "contextWindow": number }`
+  11. `title_updated`：`{ "sessionId": string, "title": string }`
+  12. `turn_done`：`{ "turnId": string, "assistantMessageId": string | null, "exitReason": "completed" | "budget_exhausted" | "cancelled" | "failed", "iterationsUsed": number, "graceCallUsed": boolean }`
+  13. `turn_error`：`{ "turnId": string, "code": string, "message": string }`
+
+### `POST /api/sessions/:id/abort`
+立即触发当前活跃 Turn 的 `AbortController.abort()` 中断模型流式输出与在途工具执行。
+- 响应（200）：`{ "aborted": boolean, "turnId": string | null }`
+
+---
+
+## 5. 分级人工审批
+
+### `GET /api/sessions/:id/approvals`
+获取会话审批列表（默认按创建时间倒序）。
+- Query 参数：`status`（可选：`pending` | `approved` | `rejected` | `expired`）
+- 响应（200）：`{ "approvals": ToolApprovalDTO[] }`
+
+### `POST /api/approvals/:id/resolve`
+决议挂起的工具审批单。
+- 请求体：
+```json
+{
+  "decision": "approved",
+  "note": "可选审批说明",
+  "enableFullAccess": false
+}
+```
+当 `enableFullAccess: true` 且 `decision === "approved"` 时，同时把对应会话更新为 `permissionMode: "full_access"`。
+- 响应（200）：`{ "approval": ToolApprovalDTO, "permissionMode": "tiered" | "full_access" }`
+
+```ts
+interface ToolApprovalDTO {
+  id: string;
+  sessionId: string;
+  turnId: string;
+  toolCallId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  riskLevel: "medium" | "high";
+  status: "pending" | "approved" | "rejected" | "expired";
+  decisionNote: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+```
+
+---
+
+## 6. 工作区文件与会话待办
+
+### `GET /api/sessions/:id/files`
+浏览会话工作区文件目录或读取指定文件内容。
+- Query 参数：
+  - `path`：可选相对路径（默认 `.`）
+  - `mode`：`tree`（默认，返回目录条目）或 `content`（返回文件文本预览，限制最大 200KB）
+- 响应（`mode=tree`）：
+```json
+{
+  "workspacePath": "/path/to/workspace",
+  "currentPath": ".",
+  "entries": [
+    { "name": "src", "path": "src", "type": "directory", "size": 0, "updatedAt": "..." },
+    { "name": "README.md", "path": "README.md", "type": "file", "size": 1024, "updatedAt": "..." }
+  ]
+}
+```
+- 响应（`mode=content`）：
+```json
+{
+  "path": "README.md",
+  "content": "...",
+  "size": 1024,
+  "truncated": false
+}
+```
+
+### `GET /api/sessions/:id/todos`
+获取会话级 `todo_list` 任务列表。
+- 响应（200）：
+```json
+{
+  "todos": [
+    {
+      "id": "todo_...",
+      "sessionId": "sess_...",
+      "itemKey": "step-1",
+      "content": "读取配置文件",
+      "status": "completed",
+      "sortOrder": 0,
+      "updatedAt": "..."
+    }
+  ]
+}
+```
+
+---
+
+## 7. 四层记忆与技能管理
+
+### `GET /api/memory/builtin`
+查询 Layer 1 内置精选长期记忆（`memory` 与 `user` 分区），可选传入 `sessionId` 同时返回该会话冻结 `System Prompt` 中的记忆快照用于对比。
+- Query 参数：`sessionId`（可选）
+- 响应（200）：
+```json
+{
+  "limits": { "memory": 2200, "user": 1375 },
+  "usage": { "memory": 420, "user": 180 },
+  "entries": [
+    {
+      "id": "mem_...",
+      "target": "memory",
+      "content": "项目默认后端端口为 3010",
+      "charLength": 14,
+      "sourceSessionId": "sess_...",
+      "createdAt": "...",
+      "updatedAt": "..."
+    }
+  ],
+  "frozenSnapshot": {
+    "sessionId": "sess_...",
+    "systemPromptHash": "...",
+    "memoryBlock": "...",
+    "userBlock": "..."
+  }
+}
+```
+
+### `POST /api/memory/builtin/mutate`
+批量新增、修补或删除 Layer 1 长期记忆（执行与 `memory` 工具一致的注入扫描与 Unicode 字符容量校验）。
+- 请求体：
+```json
+{
+  "operations": [
+    { "action": "add", "target": "memory", "content": "..." },
+    { "action": "patch", "target": "memory", "oldText": "...", "newText": "..." },
+    { "action": "remove", "target": "user", "oldText": "..." }
+  ]
+}
+```
+- 响应（200）：返回更新后的 `GET /api/memory/builtin` 结构与操作结果明细 `results`。
+
+### `GET /api/memory/external`
+查询或即时语义检索 Layer 3 `pgvector` 外部记忆。
+- Query 参数：
+  - `q`：可选自然语言检索词（存在时执行 `pgvector` HNSW 余弦相似度 Top-K 检索并返回 `score`）
+  - `status`：可选（`active` | `superseded` | `deleted` | `all`，默认 `all`）
+  - `limit`：默认 30
+- 响应（200）：
+```json
+{
+  "circuitBreaker": {
+    "state": "closed",
+    "consecutiveTimeouts": 0,
+    "inFlight": 0,
+    "lastOpenedAt": null
+  },
+  "items": [
+    {
+      "id": "ext_...",
+      "userId": "default-user",
+      "sessionId": "sess_...",
+      "factText": "...",
+      "status": "active",
+      "supersededById": null,
+      "score": 0.87,
+      "createdAt": "...",
+      "updatedAt": "..."
+    }
+  ]
+}
+```
+
+### `POST /api/memory/external`
+手动新增一条 Layer 3 语义事实并立即生成向量写入 `external_memories`。
+- 请求体：`{ "factText": string, "sessionId"?: string }`
+- 响应（201）：返回创建的条目。
+
+### `DELETE /api/memory/external/:id`
+软删除指定 Layer 3 语义记忆条目（置为 `deleted`）。
+- 响应（200）：`{ "deleted": true, "id": "..." }`
+
+### `GET /api/skills`
+列出本地技能目录中的全部技能索引。
+- 响应（200）：`{ "skills": Array<{ "name": string, "description": string, "tags": string[], "filePath": string, "updatedAt": string }> }`
+
+### `GET /api/skills/:name`
+读取指定技能的完整 `SKILL.md` 正文与元信息。
+
+### `PUT /api/skills/:name`
+创建或更新指定技能文件。
+- 请求体：`{ "description": string, "tags"?: string[], "body": string }`
+- 响应（200）：返回更新后的技能详情。
+
+### `DELETE /api/skills/:name`
+删除指定技能目录。
+- 响应（200）：`{ "deleted": true, "name": "..." }`
+
+---
+
+## 8. 定时任务调度
+
+### `GET /api/cron/jobs`
+列出全部定时任务（含最近一次运行摘要）。
+- 响应（200）：`{ "jobs": CronJobDTO[] }`
+
+### `POST /api/cron/jobs`
+创建定时任务（入口先执行双级提示词安全扫描与时间表达式校验）。
+- 请求体：
+```json
+{
+  "name": "每日代码检查",
+  "scheduleType": "cron",
+  "scheduleExpr": "0 9 * * *",
+  "mode": "agent",
+  "prompt": "检查默认工作区并汇报未完成待办",
+  "scriptPath": null,
+  "contextFromJobId": null,
+  "enabled": true,
+  "maxRepeats": null
+}
+```
+- 响应（201）：返回 `CronJobDTO`。
+
+### `PATCH /api/cron/jobs/:id`
+修改任务配置或切换 `enabled` 启停状态。
+
+### `DELETE /api/cron/jobs/:id`
+删除定时任务。
+
+### `POST /api/cron/jobs/:id/run`
+立即异步触发一次定时任务执行并返回本次 `CronRunDTO`。
+
+### `GET /api/cron/jobs/:id/runs`
+查询指定任务的历史运行记录。
+- 响应（200）：`{ "runs": CronRunDTO[] }`
+
+### `POST /api/cron/validate-prompt`
+供前端表单实时预览提示词双级安全扫描结果。
+- 请求体：`{ "prompt": string, "strict"?: boolean }`
+- 响应（200）：`{ "safe": boolean, "findings": Array<{ "rule": string, "message": string, "snippet": string }> }`
+
+---
+
+## 9. 轨迹证据与离线评测
+
+### `GET /api/traces/:turnId`
+获取单轮对话完整 Trace 事件流（按 `seq` 升序）。
+- 响应（200）：`{ "turnId": string, "sessionId": string | null, "events": TraceEventDTO[] }`
+
+### `GET /api/sessions/:id/traces`
+按轮次列出某会话下全部 Trace 摘要，方便评测与调试页面直接跳转。
+- 响应（200）：`{ "turns": Array<{ "turnId": string, "eventCount": number, "exitReason": string | null, "inputTokens": number, "outputTokens": number, "cachedTokens": number, "createdAt": string }> }`
+
+### `GET /api/eval/datasets`
+返回系统内置的可运行离线评测数据集清单（含名称、说明、用例数、类型 `trace_invariants` / `compaction_fidelity` / `live_agent`）。
+
+### `POST /api/eval/runs`
+触发一次离线评测或上下文压缩保真度基准测试。
+- 请求体：
+```json
+{
+  "datasetName": "builtin-invariants",
+  "enableLlmJudge": false,
+  "sessionId": "可选：对指定真实会话的 Trace 跑不变量检查"
+}
+```
+- 响应（201）：返回完整 `EvalRunDTO`。
+
+### `GET /api/eval/runs`
+列出历史评测批次（按 `createdAt` 倒序）。
+- 响应（200）：`{ "runs": EvalRunDTO[] }`
+
+### `GET /api/eval/runs/:id`
+读取单个评测批次的详细逐用例结果与统计指标。
