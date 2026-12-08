@@ -35,10 +35,10 @@ export class ToolCallAccumulator {
     }
   }
 
-  finish(): ToolCall[] {
+  finish(allowIncomplete = false): ToolCall[] {
     const calls = [...this.#calls].sort(([a], [b]) => a - b).map(([, call]) => ({ ...call }));
-    if (calls.some((call) => !call.id || !call.name)
-      || new Set(calls.map((call) => call.id)).size !== calls.length) {
+    if (!allowIncomplete && (calls.some((call) => !call.id || !call.name)
+      || new Set(calls.map((call) => call.id)).size !== calls.length)) {
       throw new Error("模型返回了缺失或重复标识的工具调用");
     }
     return calls;
@@ -57,7 +57,7 @@ export function readModelUsage(usage: ChatCompletionChunk["usage"]): ModelUsage 
 
 function createRoute(baseURL: string, apiKey: string, model: string): ModelRoute {
   return {
-    client: new OpenAI({ baseURL, apiKey, maxRetries: 0, timeout: 60_000 }),
+    client: new OpenAI({ baseURL, apiKey, maxRetries: 0, timeout: 120_000 }),
     model,
     deepSeek: new URL(baseURL).hostname === "api.deepseek.com",
   };
@@ -80,8 +80,10 @@ export class ModelClient {
   readonly #auxiliary: ModelRoute;
   readonly #fallback?: ModelRoute;
   readonly #judge: ModelRoute;
+  readonly #maxOutputTokens: number;
 
   constructor(config: Config) {
+    this.#maxOutputTokens = config.LLM_MAX_OUTPUT_TOKENS;
     this.#primary = createRoute(config.LLM_BASE_URL, config.LLM_API_KEY, config.LLM_MODEL);
     this.#auxiliary = createRoute(
       config.AUX_LLM_BASE_URL ?? config.LLM_BASE_URL,
@@ -191,6 +193,7 @@ export class ModelClient {
       model: route.model,
       messages: input.messages,
       stream: true,
+      max_tokens: this.#maxOutputTokens,
       stream_options: { include_usage: true },
       ...(input.tools.length ? { tools: input.tools } : {}),
       ...this.optionsFor(route),
@@ -213,6 +216,8 @@ export class ModelClient {
       }
     }
     input.signal.throwIfAborted();
-    return { text, toolCalls: calls.finish(), usage, finishReason };
+    // 异常结束由主循环记录用量和退出原因，残缺分片不会进入工具执行。
+    const finished = finishReason === "stop" || finishReason === "tool_calls";
+    return { text, toolCalls: calls.finish(!finished), usage, finishReason };
   }
 }

@@ -65,7 +65,8 @@ function excerpt(source: string, limit: number) {
   return characters.slice(0, edge).join("") + " … " + characters.slice(-edge).join("");
 }
 
-type RequestPressure = { prompt: string; tools: ChatCompletionTool[]; budget: TokenBudget; force?: boolean };
+type RequestPressure = { prompt: string; tools: ChatCompletionTool[]; budget: TokenBudget; force?: boolean;
+  transient?: ChatCompletionMessageParam[] };
 
 export class ConversationCompressor {
   constructor(private readonly db: Database, private readonly model: ModelClient,
@@ -73,7 +74,9 @@ export class ConversationCompressor {
     private readonly summaryTimeouts = { primary: 12_000, fallback: 8_000 }) {}
 
   async prepare(context: TurnContext, history: ChatCompletionMessageParam[], pressure: RequestPressure) {
-    const measure = (items: ChatCompletionMessageParam[]) => pressure.budget.estimate({ system: pressure.prompt, items, tools: pressure.tools });
+    const measure = (items: ChatCompletionMessageParam[]) => pressure.budget.estimate({
+      system: pressure.prompt, items: pressure.transient?.length ? [...items, ...pressure.transient] : items, tools: pressure.tools,
+    });
     const before = measure(history);
     if (!pressure.force && !pressure.budget.shouldCompress(before)) return history;
     const { history: rows } = await readTurnHistory(this.db, context.session.id);

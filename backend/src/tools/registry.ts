@@ -92,8 +92,10 @@ export function createToolRegistry(deps: { db: Database; approvals: ApprovalGate
   registry.register("list_dir", "查看工作区目录", directory, "safe", true, (input, ctx) => listWorkspaceFiles(ctx.session.workspacePath, input.path));
   registry.register("search_files", "搜索工作区文本", directory.extend({ query: z.string().min(1).max(256) }), "safe", true,
     (input, ctx) => searchWorkspace(ctx.session.workspacePath, input.path, input.query, ctx.signal));
-  registry.register("write_file", "写入一个工作区文件", path.extend({ content: text }), "medium", false,
-    (input, ctx) => writeWorkspaceFile(ctx.session.workspacePath, input.path, input.content));
+  registry.register("write_file", "写入工作区文件，默认覆盖。大文件可先写入基础结构，再用 append: true 或 patch_file 分段补充",
+    path.extend({ content: text.refine((value) => Buffer.byteLength(value) <= 200 * 1024, "单次写入不能超过 200 KB"),
+      append: z.boolean().default(false) }), "medium", false,
+    (input, ctx) => writeWorkspaceFile(ctx.session.workspacePath, input.path, input.content, input.append));
   registry.register("patch_file", "替换工作区文件中唯一的原文片段", path.extend({ oldText: text.min(1), newText: text }), "medium", false,
     (input, ctx) => patchWorkspaceFile(ctx.session.workspacePath, input.path, input.oldText, input.newText));
   registry.register("delete_file", "删除一个工作区文件", path, "high", false,

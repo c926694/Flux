@@ -21,6 +21,7 @@ test("缺失工具调用标识时拒绝提交", () => {
   const calls = new ToolCallAccumulator();
   calls.add([{ index: 0, function: { arguments: "{}" } }]);
   expect(() => calls.finish()).toThrow("缺失或重复标识");
+  expect(calls.finish(true)).toEqual([{ id: "", name: "", arguments: "{}" }]);
 });
 
 test("读取 OpenAI 和 DeepSeek 两种缓存用量", () => {

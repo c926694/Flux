@@ -1,5 +1,7 @@
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { constants, createWriteStream } from "node:fs";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { isWithin, permittedWorkspacePath } from "../context/context-files.js";
 import { ApiError } from "../errors.js";
@@ -47,7 +49,7 @@ export async function listWorkspaceFiles(root: string, path: string) {
   return result;
 }
 
-export async function writeWorkspaceFile(root: string, path: string, content: string) {
+export async function writeWorkspaceFile(root: string, path: string, content: string, append = false) {
   const target = await workspaceTarget(root, path, { create: true });
   if (target === root) throw new ApiError(400, "VALIDATION_ERROR", "只能写入普通文件");
   const cache = join(root, ".cache");
@@ -56,11 +58,22 @@ export async function writeWorkspaceFile(root: string, path: string, content: st
   const directory = await mkdtemp(join(cache, "flux-write-"));
   try {
     const staged = join(directory, "content");
-    let mode = 0o600;
-    try { mode = (await stat(target)).mode & 0o777; }
+    let existingMode: number | undefined;
+    try { existingMode = (await stat(target)).mode & 0o777; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    await writeFile(staged, content, { flag: "wx", mode: 0o600 });
-    await chmod(staged, mode);
+    if (append && existingMode !== undefined) {
+      // 逐块复制原文件，保留原始字节且不受文本预览长度限制。
+      const source = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        await pipeline(source.createReadStream(), createWriteStream(staged, { flags: "wx", mode: 0o600 }));
+      } finally {
+        await source.close();
+      }
+      await appendFile(staged, content);
+    } else {
+      await writeFile(staged, content, { flag: "wx", mode: 0o600 });
+    }
+    await chmod(staged, existingMode ?? 0o600);
     if (await realpath(dirname(target)) !== dirname(target)) {
       throw new ApiError(409, "CONFLICT", "写入期间目标目录已经改变");
     }

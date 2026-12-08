@@ -25,6 +25,7 @@ const envSchema = z.object({
   LLM_BASE_URL: httpUrl,
   LLM_MODEL: z.string().trim().min(1),
   LLM_CONTEXT_WINDOW: z.coerce.number().int().positive().default(131072),
+  LLM_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(256).max(131072).default(16384),
   CONTEXT_COMPRESSION_RATIO: z.coerce.number().gt(0).lt(1).default(0.75),
   BRAVE_SEARCH_API_KEY: optional(z.string().trim().min(1)),
   AUX_LLM_API_KEY: optional(z.string().trim().min(1)),

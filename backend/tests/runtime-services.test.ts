@@ -458,8 +458,26 @@ test("补丁替换保留文件权限，暂存失败保留原文", async () => {
   expect(await readdir(cache)).toEqual([]);
   await rm(cache, { recursive: true });
   await symlink(directory, cache);
-  await expect(writeWorkspaceFile(edited, "notes.txt", "不能提交")).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+  await expect(writeWorkspaceFile(edited, "notes.txt", "不能提交", true)).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
   expect(await readFile(file, "utf8")).toBe("更新内容");
+});
+
+test("分段追加原子替换文件，保留原始字节和权限", async () => {
+  const folder = join(workspace, "atomic-append");
+  await mkdir(folder);
+  const file = join(folder, "large.txt");
+  const original = Buffer.alloc(201 * 1024, 0xff);
+  await writeFile(file, original);
+  await chmod(file, 0o640);
+  const before = await stat(file);
+  await expect(writeWorkspaceFile(folder, "large.txt", "追加", true)).resolves.toEqual({ path: "large.txt", bytes: 6 });
+  expect(await readFile(file)).toEqual(Buffer.concat([original, Buffer.from("追加")]));
+  const after = await stat(file);
+  expect(after.ino).not.toBe(before.ino);
+  expect(after.mode & 0o777).toBe(0o640);
+  await writeWorkspaceFile(folder, "new.txt", "新文件", true);
+  expect(await readFile(join(folder, "new.txt"), "utf8")).toBe("新文件");
+  expect(await readdir(join(folder, ".cache"))).toEqual([]);
 });
 
 test("待办按任务键增量合并并保留其他行的版本和显示位置", async () => {

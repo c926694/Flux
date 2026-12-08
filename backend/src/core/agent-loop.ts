@@ -49,6 +49,7 @@ export interface ToolRegistry {
 export interface ContextCompressor {
   prepare(context: TurnContext, history: ChatCompletionMessageParam[], pressure: {
     prompt: string; tools: ChatCompletionTool[]; budget: TokenBudget; force?: boolean;
+    transient?: ChatCompletionMessageParam[];
   }): Promise<ChatCompletionMessageParam[]>;
 }
 
@@ -83,6 +84,8 @@ type TurnState = {
 };
 
 const closingInstruction = "工具调用预算已用尽。请依据已有的观察给出最终回复，并明确剩余工作或无法确认的结论。";
+const toolRecoveryInstruction = "刚才的工具调用达到单次输出上限，已被截断，任何调用均未执行。请缩小单次工具参数。若要写入大文件，先用 write_file 写入基础结构，再用 write_file（append: true）或 patch_file 分段补充，继续完成原任务。";
+const textRecoveryInstruction = "请紧接上文末尾直接继续输出剩余内容，不要重复已输出部分。";
 const modeInstructions = {
   ask: "当前处于询问模式。仅查阅资料并回答用户问题，禁止修改文件或执行改动操作。",
   plan: "当前处于计划模式。查阅必要资料并列出清晰、可执行的步骤，可使用 todo_list 记录计划。禁止修改文件或执行计划。",
@@ -172,17 +175,21 @@ export class ConversationLoop {
     let history = initialHistory;
     const tools = this.deps.toolRegistry?.definitions(context) ?? [];
     const tokenBudget = new TokenBudget(this.deps.contextWindow, this.deps.compressionRatio);
+    const recoveryHistory: ChatCompletionMessageParam[] = [];
+    let recoveries = 0;
+    let continuingText = false;
     let rejectedTokens: number | undefined;
     for (;;) {
       context.signal.throwIfAborted();
       const grace = budget.remaining === 0;
       const iteration = budget.used + 1;
-      const activeTools = grace ? [] : tools;
+      const activeTools = grace || continuingText ? [] : tools;
       if (this.deps.contextCompressor) {
         const current = await this.deps.prompts.getForSession(context.session);
         const count = context.session.compressionCount;
         history = await this.deps.contextCompressor.prepare(context, history, {
           prompt: current.prompt, tools: activeTools, budget: tokenBudget, force: rejectedTokens !== undefined,
+          transient: recoveryHistory,
         });
         if (count !== context.session.compressionCount) {
           const [row] = await this.deps.db.select({ systemPromptHash: sessions.systemPromptHash })
@@ -193,10 +200,11 @@ export class ConversationLoop {
       }
       const frozen = await this.deps.prompts.getForSession(context.session);
       context.session.systemPromptHash = frozen.hash;
-      const request: ChatCompletionMessageParam[] = [{ role: "system", content: frozen.prompt }, ...history];
-      if (grace) request.push({ role: "user", content: closingInstruction });
+      const request: ChatCompletionMessageParam[] = [{ role: "system", content: frozen.prompt }, ...history, ...recoveryHistory];
+      if (grace && !continuingText) request.push({ role: "user", content: closingInstruction });
       if (rejectedTokens !== undefined && estimateTokens(request) >= rejectedTokens) throw contextOverflowError();
       const scrubber = new StreamingContextScrubber();
+      const pendingAtStart = state.pendingText.length;
       const emitText = (delta: string) => {
         if (!delta) return;
         state.pendingText += delta;
@@ -224,33 +232,54 @@ export class ConversationLoop {
         });
       } catch (error) {
         if (!contextOverflow(error)) throw error;
-        if (rejectedTokens !== undefined || !this.deps.contextCompressor || state.pendingText) throw contextOverflowError();
+        if (rejectedTokens !== undefined || !this.deps.contextCompressor || state.pendingText.length > pendingAtStart) {
+          throw contextOverflowError();
+        }
         if (!grace) budget.refund();
         rejectedTokens = estimateTokens(request);
         continue;
       }
       rejectedTokens = undefined;
       emitText(scrubber.finish());
-      modelResult.text = state.pendingText;
+      modelResult.text = state.pendingText.slice(pendingAtStart);
       if (modelResult.usage) {
-        tokenBudget.observe({ system: frozen.prompt, items: history, tools: activeTools }, modelResult.usage);
+        tokenBudget.observe({ system: frozen.prompt, items: request.slice(1), tools: activeTools }, modelResult.usage);
       }
 
-      const modelError = invalidModelResult(modelResult, grace);
+      if (modelResult.finishReason === "length") {
+        const hasTools = modelResult.toolCalls.length > 0;
+        if (hasTools) state.pendingText = state.pendingText.slice(0, pendingAtStart);
+        if (!grace && recoveries < 2 && (hasTools || modelResult.text.trim())) {
+          await this.saveModelStep(context, trace, iteration, request, [], modelResult);
+          recoveries += 1;
+          if (hasTools) {
+            recoveryHistory.push({ role: "user", content: toolRecoveryInstruction });
+          } else {
+            // 续写时只请求正文，等回复结束后一次保存已发出的全部正文。
+            continuingText = true;
+            recoveryHistory.push({ role: "assistant", content: modelResult.text },
+              { role: "user", content: textRecoveryInstruction });
+          }
+          continue;
+        }
+      }
+      const combinedResult = { ...modelResult, text: state.pendingText };
+      const modelError = invalidModelResult(combinedResult, grace || continuingText);
       if (modelError) {
         await this.saveModelStep(context, trace, iteration, request, [], modelResult);
         throw modelError;
       }
-      const rows = await this.acceptModelResult(context, state, trace, iteration, modelResult);
+      const rows = await this.acceptModelResult(context, state, trace, iteration, combinedResult);
       await this.saveModelStep(context, trace, iteration, request, rows, modelResult);
       state.pendingText = "";
       const final = rows[0];
       if (modelResult.toolCalls.length === 0) {
-        state.answer = modelResult.text;
+        state.answer = combinedResult.text;
         state.assistantMessageId = final.id;
         return grace ? "budget_exhausted" : "completed";
       }
       history.push(...rows.map(toModelMessage));
+      recoveryHistory.length = 0;
     }
   }
 
