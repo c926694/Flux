@@ -12,10 +12,14 @@ build/
 .env.*
 !.env.example
 
-# Runtime data & caches
+# Runtime data, SQLite files & caches
+data/
 workspace-data/
 .cache/
 .huggingface/
+*.db
+*.db-shm
+*.db-wal
 *.log
 coverage/
 

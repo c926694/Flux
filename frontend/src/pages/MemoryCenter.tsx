@@ -427,7 +427,7 @@ export function MemoryCenter() {
               <div className="flux-panel flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4" style={{ color: "var(--success)" }} />
-                  <span className="font-medium">PgVectorMemoryProvider 熔断门控</span>
+                  <span className="font-medium">SQLite 语义向量提供器熔断门控</span>
                   <span
                     className="rounded px-2 py-0.5 font-mono text-[11px]"
                     style={{
@@ -450,7 +450,7 @@ export function MemoryCenter() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div className="flux-panel p-4">
                   <div className="mb-2 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                    pgvector HNSW Top-K 即时语义召回测试
+                    SQLite 语义向量 Top-K 即时余弦召回测试
                   </div>
                   <div className="flex gap-2">
                     <input

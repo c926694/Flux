@@ -6,6 +6,7 @@ import type {
   EvalRunDTO,
   ExternalMemoryItem,
   ExternalMemoryResponse,
+  FilesystemDirsResponse,
   HealthResponse,
   MessageDTO,
   PermissionMode,
@@ -231,6 +232,14 @@ export const api = {
       },
     ),
 
+  listFilesystemDirs: (path?: string, showHidden = false) => {
+    const search = new URLSearchParams();
+    if (path) search.set("path", path);
+    if (showHidden) search.set("showHidden", "true");
+    const qs = search.toString();
+    return requestJson<FilesystemDirsResponse>(`/api/filesystem/dirs${qs ? `?${qs}` : ""}`);
+  },
+
   listWorkspaceFiles: (sessionId: string, path = ".") =>
     requestJson<WorkspaceTreeResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/files?mode=tree&path=${encodeURIComponent(path)}`,
@@ -303,10 +312,10 @@ export const api = {
     name: string;
     scheduleType: "cron" | "interval" | "once";
     scheduleExpr: string;
-    mode: "agent" | "script";
-    prompt?: string | null;
+    prompt: string;
+    workspacePath?: string;
+    allowSideEffects?: boolean;
     skillName?: string | null;
-    scriptPath?: string | null;
     contextFromJobId?: string | null;
     enabled?: boolean;
     maxRepeats?: number | null;

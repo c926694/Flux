@@ -54,7 +54,7 @@
 ```json
 {
   "title": "可选标题",
-  "workspacePath": "可选绝对或相对路径，须位于 WORKSPACE_ACCESS_ROOT 内，默认使用 DEFAULT_WORKSPACE_PATH",
+  "workspacePath": "可选本机任意可读目录路径（支持 ~ 展开），默认使用 DEFAULT_WORKSPACE_PATH",
   "permissionMode": "tiered",
   "source": "web"
 }
@@ -222,7 +222,24 @@ interface ToolApprovalDTO {
 
 ---
 
-## 6. 工作区文件与会话待办
+## 6. 本地目录选择、工作区文件与会话待办
+
+### `GET /api/filesystem/dirs`
+供前端新建会话与定时任务时逐层浏览本机文件夹。
+- Query 参数：
+  - `path`：可选目录路径（支持 `~` 开头，留空时默认用户主目录 `os.homedir()`）
+  - `showHidden`：`true` | `false`（默认 `false`，过滤点开头的隐藏目录）
+- 响应（200）：
+```json
+{
+  "homePath": "/Users/chenpeng",
+  "currentPath": "/Users/chenpeng/Projects",
+  "parentPath": "/Users/chenpeng",
+  "entries": [
+    { "name": "agent", "path": "/Users/chenpeng/Projects/agent" }
+  ]
+}
+```
 
 ### `GET /api/sessions/:id/files`
 浏览会话工作区文件目录或读取指定文件内容。
@@ -316,9 +333,9 @@ interface ToolApprovalDTO {
 - 响应（200）：返回更新后的 `GET /api/memory/builtin` 结构与操作结果明细 `results`。
 
 ### `GET /api/memory/external`
-查询或即时语义检索 Layer 3 `pgvector` 外部记忆。
+查询或即时语义检索 Layer 3 语义记忆（SQLite 存 384 维二进制向量，进程内计算余弦相似度排序）。
 - Query 参数：
-  - `q`：可选自然语言检索词（存在时执行 `pgvector` HNSW 余弦相似度 Top-K 检索并返回 `score`）
+  - `q`：可选自然语言检索词（存在时执行余弦相似度 Top-K 检索并返回 `score`）
   - `status`：可选（`active` | `superseded` | `deleted` | `all`，默认 `all`）
   - `limit`：默认 30
 - 响应（200）：
@@ -373,33 +390,32 @@ interface ToolApprovalDTO {
 
 ---
 
-## 8. 定时任务调度
+## 8. 定时任务调度（绑定专属对话会话）
 
 ### `GET /api/cron/jobs`
-列出全部定时任务（含最近一次运行摘要）。
+列出全部定时任务（含绑定会话 ID、工作区目录、权限标志及最近一次运行摘要）。
 - 响应（200）：`{ "jobs": CronJobDTO[] }`
 
 ### `POST /api/cron/jobs`
-创建定时任务（入口先执行双级提示词安全扫描与时间表达式校验）。
-cron 表达式按 UTC 计算。`script` 模式的 `scriptPath` 可以是默认工作区内的 JSON 操作文件，也可以是 `CRON_SCRIPT_DIR` 中登记的 `.sh` 文件名。Shell 脚本在隔离的 Docker 容器中运行。
+创建对话式定时任务，并自动创建并绑定一条 `source: "cron"` 的专属对话会话（继承所选本地目录）。入口执行双级提示词安全扫描与时间表达式校验，cron 表达式按 UTC 计算。
 - 请求体：
 ```json
 {
   "name": "每日代码检查",
   "scheduleType": "cron",
   "scheduleExpr": "0 9 * * *",
-  "mode": "agent",
-  "prompt": "检查默认工作区并汇报未完成待办",
+  "prompt": "检查当前项目并汇报未完成待办",
+  "workspacePath": "/Users/chenpeng/Projects/demo",
+  "allowSideEffects": false,
   "skillName": null,
-  "scriptPath": null,
   "contextFromJobId": null,
   "enabled": true,
   "maxRepeats": null
 }
 ```
-- 响应（201）：返回 `CronJobDTO`。
+- 响应（201）：返回 `CronJobDTO`（含 `sessionId`、`workspacePath`、`allowSideEffects`）。
 
-`skillName` 为可选技能名称，仅用于 `agent` 模式。保存及运行任务时读取技能当前正文。原始任务提示词走严格扫描，加入技能正文及前序任务输出后再扫描指令覆盖与凭据披露。
+定时任务到期触发时直接向其绑定的 `sessionId` 推进一轮真实对话；用户可在左侧栏点击该定时会话继续追聊。`allowSideEffects` 默认 `false`（无人值守时仅放行只读、记忆、历史与联网查询类工具）；设为 `true` 时允许在绑定目录内执行写入与终端工具，但始终禁用 `cronjob_manage`。`skillName` 为可选技能名称，原始提示词走严格扫描，拼装技能与前序任务输出后再扫描指令覆盖与凭据披露。
 
 ### `PATCH /api/cron/jobs/:id`
 修改任务配置或切换 `enabled` 启停状态。

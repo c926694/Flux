@@ -181,17 +181,30 @@ export interface SkillDetailDTO extends SkillSummaryDTO {
   rawContent?: string;
 }
 
+export interface FilesystemDirEntry {
+  name: string;
+  path: string;
+}
+
+export interface FilesystemDirsResponse {
+  homePath: string;
+  currentPath: string;
+  parentPath: string | null;
+  entries: FilesystemDirEntry[];
+}
+
 export interface CronJobDTO {
   id: string;
   userId: string;
+  sessionId: string;
+  workspacePath: string;
   name: string;
   scheduleType: "cron" | "interval" | "once";
   scheduleExpr: string;
-  mode: "agent" | "script";
-  prompt: string | null;
-  scriptPath: string | null;
-  contextFromJobId: string | null;
+  prompt: string;
+  allowSideEffects: boolean;
   skillName: string | null;
+  contextFromJobId: string | null;
   enabled: boolean;
   maxRepeats: number | null;
   runCount: number;

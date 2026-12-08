@@ -19,6 +19,7 @@ import {
 import { api } from "../api/client";
 import type { PermissionMode } from "../api/types";
 import { useTheme } from "../theme";
+import { DirectoryField } from "./DirectoryPickerModal";
 
 interface AppShellProps {
   children: ReactNode;
@@ -400,14 +401,13 @@ export function AppShell({ children }: AppShellProps) {
             <div className="mt-4 space-y-3.5 text-xs">
               <div>
                 <label className="mb-1.5 block font-medium" style={{ color: "var(--text-secondary)" }}>
-                  受控工作区目录（留空使用默认工作区）
+                  本地工作区目录（支持逐层点选或粘贴任意本机目录）
                 </label>
-                <input
-                  type="text"
+                <DirectoryField
                   value={newWorkspace}
-                  onChange={(e) => setNewWorkspace(e.target.value)}
-                  placeholder="例如：./workspace-data/default"
-                  className="flux-input w-full px-3 py-2 font-mono text-xs"
+                  onChange={setNewWorkspace}
+                  placeholder="留空使用默认工作区，或点击右侧浏览本机目录"
+                  ariaLabel="会话本地工作区目录"
                 />
               </div>
 
@@ -454,6 +454,20 @@ export function AppShell({ children }: AppShellProps) {
                 </div>
               </div>
             </div>
+
+            {createSessionMutation.isError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: "var(--danger-soft)",
+                  borderColor: "var(--danger-border)",
+                  color: "var(--danger)",
+                }}
+              >
+                {createSessionMutation.error.message}
+              </div>
+            )}
 
             <div className="mt-5 flex justify-end gap-2">
               <button

@@ -5,10 +5,10 @@
 本项目参考 `NousResearch/hermes-agent` 的核心运行时与四层记忆思想，采用全 TypeScript（后端 Fastify + OpenAI SDK，前端 React + TypeScript）构建纯 Web 端通用自主工作台 Agent。
 
 - **核心能力定位**：支持在受控工作区中读写代码与执行终端命令、联网信息检索、四层记忆积累与检索、多步流程技能（Skills）沉淀、无人值守定时任务调度，以及全链路 Trace 录制与离线自动化评测。
-- **交付与运行形态**：纯 Web 端前后端分离架构，通过 Docker Compose 一键拉起前端、Fastify 后端与 PostgreSQL 16（含 `pgvector` 与 `pg_trgm` 扩展）。本机部署时挂载指定宿主机项目目录即可直接操作本地工程；云服务器部署时通过按会话隔离的 Docker 容器沙箱安全隔离文件与命令执行。
+- **交付与运行形态**：面向个人使用的纯 Web 端前后端分离架构，本地默认使用单文件 SQLite（`./data/flux.db`，WAL 模式）零外部数据库依赖直接启动，同时保留 `DockerEnvironment` 作为可选容器沙箱。前端支持浏览并选择用户本机任意项目目录作为会话工作区。
 - **核心设计原则**：
   1. **System Prompt 会话级冻结**：会话启动时按缓存友好顺序组装一次并冻结，中途更新长期记忆不改写当前会话前缀，仅在新建会话或上下文压缩后重建，保护上游 Prompt Prefix Cache 命中率。
-  2. **Provider 与 Manager 职责分离**：具体能力本体（`PgVectorMemoryProvider`、`LocalEnvironment`、`DockerEnvironment`、各工具实现）只负责业务逻辑；上层管理者（`MemoryManager`、`EnvironmentManager`、`ToolRegistry`）统一承担异步调度、脱敏、熔断、分级审批与资源回收。
+  2. **Provider 与 Manager 职责分离**：具体能力本体（`SqliteVectorMemoryProvider`、`LocalEnvironment`、`DockerEnvironment`、各工具实现）只负责业务逻辑；上层管理者（`MemoryManager`、`EnvironmentManager`、`ToolRegistry`）统一承担异步调度、脱敏、熔断、分级审批与资源回收。
   3. **核心运行时零重型编排框架**：直接基于官方 `openai` SDK 编写可控主循环，完全掌控流式聚合、前缀缓存统计、工具剪枝与异常恢复路径。
   4. **数据库访问约束**：全部数据表使用逻辑外键，禁止设置物理外键和连表查询（关联数据通过先查 ID 列表再执行一次批量查询组装）；普通只读查询不包显式事务；持有数据库事务期间禁止执行 LLM 调用或外部网络 IO。
 
@@ -44,14 +44,14 @@ flowchart TD
 
     subgraph Providers["底层能力实现 (Providers & Tools)"]
         LLM["ModelClient (OpenAI SDK)<br/>主模型 / 辅助摘要模型 / Embedding 模型 / 备用路由"]
-        PgVec["PgVectorMemoryProvider<br/>事实抽取 + 冲突更新 + HNSW 检索"]
+        PgVec["SqliteVectorMemoryProvider<br/>事实抽取 + 冲突更新 + 内存余弦检索"]
         EnvImpl["ExecutionEnvironment<br/>LocalEnvironment / DockerEnvironment"]
         Skills["SkillRegistry<br/>本地 Markdown 技能索引与按需加载"]
-        CronSched["CronScheduler<br/>60s Ticker + 原子抢占 + 注入扫描"]
+        CronSched["CronScheduler<br/>60s Ticker + 绑定会话定时对话 + 注入扫描"]
     end
 
     subgraph Storage["存储与评测层"]
-        PG["PostgreSQL 16 (pgvector + pg_trgm)<br/>会话 / 全文索引 / 记忆 / 向量 / 定时 / 审批 / Trace"]
+        PG["SQLite 单文件数据库 (WAL + FTS5)<br/>会话 / 全文索引 / 记忆 / 向量 BLOB / 定时 / 审批 / Trace"]
         EvalEng["Offline Eval Engine<br/>不变量断言 + LLM-as-a-Judge + 压缩基准"]
     end
 
@@ -138,7 +138,7 @@ sequenceDiagram
 | Web 框架与日志 | `fastify`、`@fastify/cors`、`pino` | HTTP 路由、SSE 流式推送、`onReady` 启动调度器、`onClose` 排空后台异步记忆队列与回收沙箱、结构化日志按 `sessionId`/`turnId` 关联 |
 | 入口校验与类型同源 | `zod`、`fastify-type-provider-zod` | HTTP 入口、工具入参、环境配置、评测用例统一单次入口校验，并自动推导 TypeScript 类型 |
 | 模型调用客户端 | `openai` | 直接调用标准 Chat Completions 流式接口、Function Calling 与 Embeddings 接口，兼容 OpenAI、DeepSeek、Qwen、OpenRouter 与本地 Ollama |
-| 数据库与 ORM | PostgreSQL 16（`pgvector/pgvector:pg16`）、`drizzle-orm`、`postgres` | 一套数据库统一承载关系数据、英文/中文双全文索引（`tsvector` + `pg_trgm`）、向量语义检索（`pgvector` HNSW）、定时任务原子抢占与 Trace 存储 |
+| 数据库与 ORM | SQLite（WAL + FTS5）、`drizzle-orm` | 单文件数据库统一承载全部 12 张逻辑表、FTS5 双索引全文检索（常规分词 + CJK `trigram`）、384 维向量 BLOB 存储、定时任务原子抢占与 Trace 存储 |
 | 预算与调度解析 | `js-tiktoken`、`cron-parser` | 请求前 Token 预算估算（响应后按模型 `usage` 校准）、Cron 与间隔时间表达式解析及积压快进计算 |
 | 执行环境与沙箱 | `node:child_process`、`dockerode` | 实现 `LocalEnvironment` 受限目录子进程与 `DockerEnvironment` 按会话隔离容器 |
 | 进程内缓存 | `lru-cache` | 缓存会话级冻结 `System Prompt` 与外部记忆轮后预热结果 |
@@ -263,21 +263,23 @@ sequenceDiagram
 | `decision_note` | `text` | 用户拒绝或附带的审批说明 |
 | `created_at` / `resolved_at` | `timestamptz` | 发起与处理时间 |
 
-### 4.9 `cron_jobs` 与 `cron_runs`（定时任务与执行日志表）
+### 4.9 `cron_jobs` 与 `cron_runs`（对话式定时任务与执行日志表）
 | 表与字段 | 类型 | 业务说明 |
 | --- | --- | --- |
-| `cron_jobs.id` | `varchar(64)` PK | 定时任务唯一标识 |
-| `cron_jobs.user_id` | `varchar(64)` INDEX | 所属用户逻辑外键 |
-| `cron_jobs.name` | `varchar(128)` | 任务名称 |
-| `cron_jobs.schedule_type` / `schedule_expr` | `varchar` | 调度类型（`cron` / `interval` / `once`）与时间表达式 |
-| `cron_jobs.mode` | `varchar(16)` | 执行模式：`agent`（启动独立会话 Agent）或 `script`（直接跑受控脚本，零模型消耗） |
-| `cron_jobs.prompt` / `script_path` | `text` | 通过双级安全扫描的提示词或脚本路径 |
-| `cron_jobs.skill_name` | `varchar(64)` | 可选技能名称，定时 Agent 运行时读取该技能的正文 |
-| `cron_jobs.context_from_job_id` | `varchar(64)` | 可选前序定时任务逻辑外键，用于注入上一次关联任务输出 |
-| `cron_jobs.enabled` / `max_repeats` / `run_count` | `boolean` / `integer` | 启停标志、重复上限与已执行次数 |
-| `cron_jobs.next_run_at` | `timestamptz` INDEX | 下次到期时间，供调度器单条条件 `UPDATE` 原子抢占 |
-| `cron_runs.id` / `job_id` / `session_id` | `varchar(64)` | 运行记录主键、任务逻辑外键、独立会话逻辑外键 |
-| `cron_runs.status` / `output_summary` / `error_message` / `duration_ms` | `varchar` / `text` / `integer` | 执行状态（`running` / `succeeded` / `failed` / `timed_out`）、输出摘要、错误信息与耗时 |
+| `cron_jobs.id` | `text` PK | 定时任务唯一标识 |
+| `cron_jobs.user_id` | `text` INDEX | 所属用户逻辑外键 |
+| `cron_jobs.session_id` | `text` | 该定时任务绑定的专属对话会话逻辑外键 |
+| `cron_jobs.workspace_path` | `text` | 该定时任务绑定的本地目录路径 |
+| `cron_jobs.name` | `text` | 任务名称 |
+| `cron_jobs.schedule_type` / `schedule_expr` | `text` | 调度类型（`cron` / `interval` / `once`）与时间表达式 |
+| `cron_jobs.prompt` | `text` | 通过双级安全扫描的定时对话提示词 |
+| `cron_jobs.allow_side_effects` | `integer` | 无人值守触发时是否允许写入文件与执行命令（默认 `0` 只读安全） |
+| `cron_jobs.skill_name` | `text` | 可选技能名称，定时运行时读取该技能的正文 |
+| `cron_jobs.context_from_job_id` | `text` | 可选前序定时任务逻辑外键，用于注入上一次关联任务输出 |
+| `cron_jobs.enabled` / `max_repeats` / `run_count` | `integer` | 启停标志、重复上限与已执行次数 |
+| `cron_jobs.next_run_at` | `text` INDEX | 下次到期 ISO UTC 时间，供调度器单条条件 `UPDATE` 原子抢占 |
+| `cron_runs.id` / `job_id` / `session_id` | `text` | 运行记录主键、任务逻辑外键、绑定会话逻辑外键 |
+| `cron_runs.status` / `output_summary` / `error_message` / `duration_ms` | `text` / `integer` | 执行状态（`running` / `succeeded` / `failed` / `timed_out`）、输出摘要、错误信息与耗时 |
 
 ### 4.10 `trace_events` 与 `eval_runs`（轨迹证据与离线评测表）
 | 表与字段 | 类型 | 业务说明 |
@@ -324,10 +326,10 @@ sequenceDiagram
   - 维护 `memory`（默认 2200 字符）与 `user`（默认 1375 字符）两个分区，按 Unicode 码点严格计算字符容量（含条目分隔符）。
   - 提供 `memory` 工具批量原子接口 `operations: Array<{ action: "add" | "patch" | "remove", ... }>`：写入前执行严格提示词注入扫描；`patch` / `remove` 支持整条精确匹配、子串匹配、标点空白折叠容错匹配，未命中时返回词重合度最高的 3 条候选；编辑结果写入数据库并通过工具返回值即时通知本轮模型，不改写当前会话冻结的 `System Prompt`。
 - **Layer 2 会话原文检索（`tools/session-search-tool.ts`）**：
-  - 基于 PostgreSQL `messages` 表的 `search_tsv` 与 `ts_rank_cd` 处理英文全文排名，使用 `pg_trgm` 和 `ILIKE` 支持中文、代码子串及短词检索。
+  - 基于 SQLite FTS5 双虚拟表（常规分词 `messages_fts` 与 CJK 三元组 `messages_fts_trigram`）结合短词 `LIKE` 兜底，支持中英文、代码子串及短词检索（`role='tool'` 截取前 8192 字符建索引）。
   - 支持五种形态：`DISCOVERY`（跨会话搜索，按血缘去重，隐藏 `subagent`/`eval` 来源，对 `cron` 来源降权防召回淹没）、`SEARCH-IN-SESSION`（会话内检索）、`SCROLL`（围绕锚点消息拉取前后窗口）、`READ`（读头尾与单条 2000 字符截断）、`BROWSE`（浏览近期会话）。
-- **Layer 3 语义记忆层（`memory-provider.ts`、`memory-manager.ts`、`providers/pgvector-provider.ts`、`scrubber.ts`、`redactor.ts`）**：
-  - `MemoryProvider` 精简接口规范 + `PgVectorMemoryProvider` 实现（轮后由辅助模型抽取离散事实，检索 Top-K 相似旧事实后决策新增、合并更新或标记旧条目 `superseded`，生成 Embedding 写入 `external_memories` 表）。
+- **Layer 3 语义记忆层（`memory-provider.ts`、`memory-manager.ts`、`providers/sqlite-vector-provider.ts`、`scrubber.ts`、`redactor.ts`）**：
+  - `MemoryProvider` 精简接口规范 + `SqliteVectorMemoryProvider` 实现（轮后由辅助模型抽取离散事实，生成 384 维向量以二进制 BLOB 写入 `external_memories`，在进程内按用户隔离过滤并计算精确余弦相似度决策新增或标记旧条目 `superseded`）。
   - `MemoryManager` 统一编排：单外部供应商约束、`isTrivialPrompt()` 短路跳过无语义确认词、`<memory-context>` 围栏注入本轮 `user` 消息并按节去重、`StreamingContextScrubber` 状态机拦截跨分片泄露标签、`redactForProvider()` 出口脱敏与学习式二次擦除、按 `sessionId` 串行异步 Promise 队列（中断轮次跳过写入，进程退出最多排空 5 秒）、`StuckCallGate` 超时熔断器（连续 4 次超时熔断，每 60 秒半开探测 1 次，在途并发上限 16）。
 - **Layer 4 Skills 技能库（`tools/skill-tool.ts`）**：
   - 扫描本地技能目录中带 YAML 元信息的 `SKILL.md`，在 `System Prompt` 仅注入精简名称与一句话描述，执行时模型通过 `skill_view(name)` 按需加载完整流程，并支持通过 `skill_manage` 沉淀或修补技能文档。
@@ -351,11 +353,11 @@ sequenceDiagram
   - 容器使用只读工作区挂载与隔离网络，文件行数统计通过容器内固定程序执行。会话关闭或空闲超时后回收容器。
   - 区分“命令非零退出码（正常业务结果）”与“Docker 守护进程断连（`EnvironmentConnectionError`，不缓存坏实例）”。
 
-### 5.6 模块六：定时任务调度与安全防线（`backend/src/cron/`）
+### 5.6 模块六：对话式定时任务调度与安全防线（`backend/src/cron/`）
 - **`CronScheduler`（`scheduler.ts`）**：
   - 在 Fastify `onReady` 启动 60 秒周期 Ticker，`onClose` 停止派发并等待当前短任务退出。
-  - 通过单条 PostgreSQL 条件原子更新抢占到期任务并先行推进 `next_run_at`（支持 `cron-parser` 计算下一次触发时间与停机积压快进），保障多实例部署下的 At-Most-Once 语义。
-  - `script` 模式支持工作区 JSON 操作文件和操作者登记在 `CRON_SCRIPT_DIR` 中的 `.sh` 文件。Shell 脚本在一次性 Docker 容器中运行，容器禁用网络，根文件系统只读。`agent` 模式创建 `source='cron'` 的独立会话，提供只读工作区与会话工具，并设置独立超时。
+  - 通过单条 SQLite 条件原子更新抢占到期任务并先行推进 `next_run_at`（支持 `cron-parser` 计算下一次触发时间与停机积压快进），保障 At-Most-Once 语义。
+  - 每个定时任务绑定一条 `source='cron'` 的专属对话会话（默认继承选定工作区目录），每次触发直接在该绑定会话上追加一轮真实对话，用户点开即可继续追聊；默认只读安全运行，勾选 `allowSideEffects` 后允许在绑定目录内自动写入与执行命令，但始终禁用 `cronjob_manage` 防止自繁殖。
 - **单工具压缩与双级提示词安全扫描（`cron-tool.ts`、`prompt-scan.ts`）**：
   - 对模型仅暴露单一动作导向工具 `cronjob_manage(action: "create" | "list" | "pause" | "resume" | "update" | "remove" | "run_now")`，避免多工具挤压每轮 Schema 预算。
   - 用户原始定时提示词走严格扫描（拦截提示词注入、读取 `.env`/私钥、凭据外传 `curl`/`wget` 命令及隐形零宽 Unicode，同时精准放行合法 Emoji ZWJ 序列）；拼装已审核 Skill 正文后走宽松注入指令扫描防止文档示例误杀。
@@ -422,7 +424,7 @@ sequenceDiagram
   - `src/components/`：流式消息、审批弹窗、工具与压缩卡片、Token 仪表盘、Trace 时间轴
   - `src/api/`：类型安全的 REST 与 SSE 流式客户端
 - `docker/`
-  - `docker-compose.yml`：编排 `postgres`（`pgvector/pgvector:pg16`）、`backend`（Fastify，可选挂载工作区或 Docker Socket 支撑容器沙箱）、`frontend`（Nginx 托管静态构建产物并反向代理 `/api`）
+  - `docker-compose.yml`：编排 `backend`（Fastify，挂载本地 SQLite 数据卷、工作区与 Docker Socket 支撑容器沙箱）与 `frontend`（Nginx 托管静态构建产物并反向代理 `/api`）
   - `sandbox.Dockerfile`：面向 `DockerEnvironment` 的轻量非 root 沙箱基础镜像（预装 Node.js、Python、Git、常用命令行工具）
 - `docs/`
   - `project-plan.md`：本完整架构与功能设计文档
