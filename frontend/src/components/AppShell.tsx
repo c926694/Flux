@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Brain,
   Clock,
+  Cpu,
   FlaskConical,
   MessageSquare,
   Moon,
@@ -21,6 +22,7 @@ import type { PermissionMode } from "../api/types";
 import { useTheme } from "../theme";
 import { DirectoryField } from "./DirectoryPickerModal";
 import { getSessionModeMeta, SessionModeGrid } from "./SessionModeSelector";
+import { SessionModelSelector } from "./SessionModelSelector";
 
 interface AppShellProps {
   children: ReactNode;
@@ -31,6 +33,7 @@ const NAV_ITEMS = [
   { to: "/memory", label: "记忆与技能", icon: Brain, end: false },
   { to: "/cron", label: "定时任务", icon: Clock, end: false },
   { to: "/eval", label: "评测与轨迹", icon: FlaskConical, end: false },
+  { to: "/models", label: "模型设置", icon: Cpu, end: false },
 ];
 
 export function AppShell({ children }: AppShellProps) {
@@ -45,6 +48,7 @@ export function AppShell({ children }: AppShellProps) {
   const [showNewModal, setShowNewModal] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
   const [newPermission, setNewPermission] = useState<PermissionMode>("normal");
+  const [newModelProfileId, setNewModelProfileId] = useState<string | null>(null);
 
   const activeSessionId = location.pathname === "/" ? searchParams.get("session") : null;
 
@@ -71,6 +75,7 @@ export function AppShell({ children }: AppShellProps) {
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       setShowNewModal(false);
       setNewWorkspace("");
+      setNewModelProfileId(null);
       navigate(`/?session=${encodeURIComponent(created.id)}`);
     },
   });
@@ -328,11 +333,13 @@ export function AppShell({ children }: AppShellProps) {
           style={{ borderColor: "var(--border-subtle)" }}
         >
           {collapsed ? (
-            <div
-              className="flex flex-col items-center gap-1"
+            <button
+              type="button"
+              onClick={() => navigate("/models")}
+              className="flex w-full flex-col items-center gap-1"
               title={
                 isOnline
-                  ? `在线 · ${health.model} · ${health.executionEnv}`
+                  ? `在线 · ${health.model} · ${health.executionEnv}（点击管理模型）`
                   : "后端服务未连接"
               }
             >
@@ -342,9 +349,15 @@ export function AppShell({ children }: AppShellProps) {
                   backgroundColor: isOnline ? "var(--success)" : "var(--danger)",
                 }}
               />
-            </div>
+            </button>
           ) : (
-            <div className="flex items-center justify-between gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() => navigate("/models")}
+              title="点击前往模型设置"
+              className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-0.5 text-left text-[11px] transition-colors"
+              style={{ color: "var(--text-secondary)" }}
+            >
               <div className="flex min-w-0 items-center gap-2">
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
@@ -365,7 +378,7 @@ export function AppShell({ children }: AppShellProps) {
                 <span>{health?.executionEnv ?? "off"}</span>
                 {health && <span>· {Math.round(health.contextWindow / 1024)}K</span>}
               </div>
-            </div>
+            </button>
           )}
         </div>
       </aside>
@@ -418,6 +431,17 @@ export function AppShell({ children }: AppShellProps) {
                 </label>
                 <SessionModeGrid value={newPermission} onChange={setNewPermission} />
               </div>
+
+              <div>
+                <label className="mb-1.5 block font-medium" style={{ color: "var(--text-secondary)" }}>
+                  对话模型
+                </label>
+                <SessionModelSelector
+                  value={newModelProfileId}
+                  onChange={setNewModelProfileId}
+                  fullWidth
+                />
+              </div>
             </div>
 
             {createSessionMutation.isError && (
@@ -449,6 +473,7 @@ export function AppShell({ children }: AppShellProps) {
                   createSessionMutation.mutate({
                     workspacePath: newWorkspace.trim() || undefined,
                     permissionMode: newPermission,
+                    modelProfileId: newModelProfileId,
                     source: "web",
                   })
                 }

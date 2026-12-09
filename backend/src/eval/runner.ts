@@ -31,7 +31,7 @@ const LIVE_JUDGE_PROMPT = "判断候选答案是否等于标准答案。只输�
 
 export class EvalRunner {
   constructor(private readonly db: Database, private readonly model: ModelClient, private readonly turns: InternalTurns,
-    private readonly userId: string, private readonly modelName: string, private readonly auxModel: string) {}
+    private readonly userId: string) {}
 
   async datasets() {
     const count = await this.availableCount();
@@ -45,7 +45,7 @@ export class EvalRunner {
   async run(input: z.infer<typeof evalInput>, requestSignal: AbortSignal) {
     const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(120_000)]);
     const useJudge = input.enableLlmJudge && input.datasetName !== "builtin-invariants";
-    const options = { userId: this.userId, model: this.modelName, auxModel: this.auxModel,
+    const options = { userId: this.userId, model: this.model.resolvePrimary().profile.modelId, auxModel: this.model.auxiliaryModel,
       enableLlmJudge: useJudge, sessionId: input.sessionId ?? null,
       ...(input.toolExpectations ? { toolExpectations: input.toolExpectations } : {}),
       ...(useJudge ? { judgeModel: this.model.judgeModel,

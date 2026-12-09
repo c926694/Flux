@@ -6,6 +6,7 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig, resolveProjectPath } from "../src/config.js";
 import { ModelClient } from "../src/core/model-client.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { TraceRecorder } from "../src/core/trace-recorder.js";
 import { createDatabase } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
@@ -52,7 +53,7 @@ afterAll(async () => {
   }
 });
 
-test("SQLite 迁移可重复执行，包含 12 张业务表及 FTS5 索引", () => {
+test("SQLite 迁移可重复执行，包含 14 张业务表及 FTS5 索引", () => {
   migrate(client);
   migrate(client);
   expect(client.pragma("journal_mode", { simple: true })).toBe("wal");
@@ -61,7 +62,7 @@ test("SQLite 迁移可重复执行，包含 12 张业务表及 FTS5 索引", () 
   const tables = client.prepare(`SELECT name FROM pragma_table_list
     WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).pluck().all();
   expect(tables).toEqual([
-    "cron_jobs", "cron_runs", "eval_runs", "external_memories", "memory_entries", "messages",
+    "cron_jobs", "cron_runs", "eval_runs", "external_memories", "memory_entries", "messages", "model_profiles", "model_providers",
     "pruned_tool_archives", "sessions", "system_prompts", "todos", "tool_approvals", "trace_events",
   ]);
   for (const table of tables) expect(client.prepare("SELECT * FROM pragma_foreign_key_list(?)").all(table)).toEqual([]);
@@ -81,8 +82,8 @@ test("旧会话升级为 normal，保留其他模式和冻结提示词", () => {
     PRAGMA user_version = 1;`);
     migrate(legacy);
     migrate(legacy);
-    expect(legacy.pragma("user_version", { simple: true })).toBe(2);
-    expect(legacy.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual([
+    expect(legacy.pragma("user_version", { simple: true })).toBe(3);
+    expect(legacy.prepare("SELECT id, permission_mode, system_prompt_hash FROM sessions ORDER BY id").all()).toEqual([
       { id: "full", permission_mode: "full_access", system_prompt_hash: "full-frozen" },
       { id: "old", permission_mode: "normal", system_prompt_hash: "frozen" },
     ]);
@@ -105,7 +106,7 @@ test("默认模式为 normal，切换四种模式保留冻结提示词", async (
 });
 
 test("精确向量检索按余弦相似度排序并隔离用户和状态", async () => {
-  const provider = new SQLiteVectorMemoryProvider(db, new ModelClient(config), config);
+  const provider = new SQLiteVectorMemoryProvider(db, new ModelClient(new ModelRegistry(db)), config);
   const vector = (value: number) => [1, value, ...Array<number>(382).fill(0)];
   const save = (owner: string, text: string, value: number) => provider["save"](owner, null, text, vector(value), null);
   const first = await save("owner", "最近", 1);

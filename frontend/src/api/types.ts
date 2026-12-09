@@ -2,6 +2,7 @@
 
 export type SessionSource = "web" | "cron" | "subagent" | "eval";
 export type PermissionMode = "ask" | "plan" | "normal" | "full_access";
+export type ModelProtocol = "openai";
 export type RiskLevel = "safe" | "medium" | "high";
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 export type ExitReason = "completed" | "budget_exhausted" | "cancelled" | "failed";
@@ -23,6 +24,62 @@ export interface HealthResponse {
   memoryCircuitBreaker: CircuitBreakerStatus;
 }
 
+export interface ModelProfileDTO {
+  id: string;
+  providerId: string;
+  name: string;
+  modelId: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  isDefaultPrimary: boolean;
+  isDefaultAuxiliary: boolean;
+  isDefaultFallback: boolean;
+  isDefaultJudge: boolean;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ModelProviderDTO {
+  id: string;
+  name: string;
+  protocol: ModelProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+  models: ModelProfileDTO[];
+}
+
+export interface ModelsOverviewResponse {
+  providers: ModelProviderDTO[];
+  defaults: {
+    primaryProfileId: string | null;
+    auxiliaryProfileId: string | null;
+    fallbackProfileId: string | null;
+    judgeProfileId: string | null;
+  };
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  latencyMs: number;
+  resolvedModel: string | null;
+  error: string | null;
+}
+
+export interface DiscoveredModelItem {
+  id: string;
+  ownedBy?: string;
+}
+
+export interface ProviderDiscoverResponse {
+  providerId: string;
+  models: DiscoveredModelItem[];
+}
+
 export interface SessionDTO {
   id: string;
   userId: string;
@@ -32,6 +89,10 @@ export interface SessionDTO {
   title: string;
   workspacePath: string;
   permissionMode: PermissionMode;
+  modelProfileId: string | null;
+  effectiveModelProfileId: string;
+  modelName: string;
+  modelId: string;
   systemPromptHash: string | null;
   compressionCount: number;
   compressionCooldownUntil: string | null;

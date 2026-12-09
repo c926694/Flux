@@ -9,8 +9,14 @@ import type {
   FilesystemDirsResponse,
   HealthResponse,
   MessageDTO,
+  ModelProfileDTO,
+  ModelProtocol,
+  ModelProviderDTO,
+  ModelsOverviewResponse,
+  ModelTestResult,
   PermissionMode,
   PromptScanResult,
+  ProviderDiscoverResponse,
   PrunedArchiveDTO,
   SessionDetailDTO,
   SessionDTO,
@@ -178,6 +184,7 @@ export const api = {
     title?: string;
     workspacePath?: string;
     permissionMode?: PermissionMode;
+    modelProfileId?: string | null;
     source?: "web" | "cron" | "subagent" | "eval";
   }) =>
     requestJson<SessionDTO>("/api/sessions", {
@@ -188,7 +195,10 @@ export const api = {
   getSession: (id: string) =>
     requestJson<SessionDetailDTO>(`/api/sessions/${encodeURIComponent(id)}`),
 
-  updateSession: (id: string, body: { title?: string; permissionMode?: PermissionMode }) =>
+  updateSession: (
+    id: string,
+    body: { title?: string; permissionMode?: PermissionMode; modelProfileId?: string | null },
+  ) =>
     requestJson<SessionDTO>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(body),
@@ -377,4 +387,102 @@ export const api = {
 
   getEvalRun: (id: string) =>
     requestJson<EvalRunDTO>(`/api/eval/runs/${encodeURIComponent(id)}`),
+
+  listModelProviders: () => requestJson<ModelsOverviewResponse>("/api/models/providers"),
+
+  createModelProvider: (body: {
+    name: string;
+    protocol?: ModelProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    enabled?: boolean;
+  }) =>
+    requestJson<ModelProviderDTO>("/api/models/providers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateModelProvider: (
+    id: string,
+    body: {
+      name?: string;
+      protocol?: ModelProtocol;
+      baseUrl?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<ModelProviderDTO>(`/api/models/providers/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  deleteModelProvider: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(`/api/models/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  discoverProviderModels: (id: string) =>
+    requestJson<ProviderDiscoverResponse>(`/api/models/providers/${encodeURIComponent(id)}/discover`, {
+      method: "POST",
+    }),
+
+  createModelProfile: (body: {
+    providerId: string;
+    name: string;
+    modelId: string;
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    enabled?: boolean;
+    isDefaultPrimary?: boolean;
+    isDefaultAuxiliary?: boolean;
+    isDefaultFallback?: boolean;
+    isDefaultJudge?: boolean;
+  }) =>
+    requestJson<ModelProfileDTO>("/api/models/profiles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateModelProfile: (
+    id: string,
+    body: {
+      name?: string;
+      modelId?: string;
+      contextWindow?: number;
+      maxOutputTokens?: number;
+      enabled?: boolean;
+      isDefaultPrimary?: boolean;
+      isDefaultAuxiliary?: boolean;
+      isDefaultFallback?: boolean;
+      isDefaultJudge?: boolean;
+    },
+  ) =>
+    requestJson<ModelProfileDTO>(`/api/models/profiles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  deleteModelProfile: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(`/api/models/profiles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  testModelProfile: (id: string) =>
+    requestJson<ModelTestResult>(`/api/models/profiles/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+    }),
+
+  testDraftModel: (body: {
+    protocol?: ModelProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    providerId?: string;
+    modelId: string;
+  }) =>
+    requestJson<ModelTestResult>("/api/models/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

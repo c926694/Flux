@@ -5,6 +5,7 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import { resolveProjectPath, type Config } from "../config.js";
 import type { ActiveTurns } from "../core/active-turns.js";
+import type { ModelProfile, ModelRegistry } from "../core/model-registry.js";
 import type { SystemPromptBuilder } from "../context/prompt-builder.js";
 import type { Database } from "../db/client.js";
 import { externalMemories, memoryEntries, messages, prunedToolArchives, sessions, todos, toolApprovals, traceEvents } from "../db/schema.js";
@@ -15,6 +16,7 @@ const id = z.string().min(1).max(64).refine((value) => !value.includes("\0"));
 export const sessionParams = z.object({ id });
 const source = z.enum(["web", "cron", "subagent", "eval"]);
 const permissionMode = z.enum(["ask", "plan", "normal", "full_access"]);
+const modelProfileId = id.nullable().optional();
 const title = z.string().trim().max(128).refine((value) => !value.includes("\0"));
 const flag = z.enum(["true", "false"]).transform((value) => value === "true").default(true);
 const { checkpointAfterSeq: _checkpointAfterSeq, toolCallsJson, ...messageColumns } = getTableColumns(messages);
@@ -27,28 +29,30 @@ export async function requireSession(db: Database, id: string, userId: string): 
   return session;
 }
 
-function sessionDTO(session: Session, contextWindow: number) {
-  return { ...session, contextWindow };
+function sessionDTO(session: Session, profile: ModelProfile) {
+  return { ...session, effectiveModelProfileId: profile.id, modelName: profile.name, modelId: profile.modelId,
+    contextWindow: profile.contextWindow };
 }
 
 type SessionsDeps = {
   db: Database;
   config: Config;
+  registry: ModelRegistry;
   prompts: SystemPromptBuilder;
   activeTurns: ActiveTurns;
   releaseEnvironment: (id: string) => Promise<void>;
 };
 
-export function registerSessionRoutes(app: FastifyInstance, { db, config, prompts, activeTurns, releaseEnvironment }: SessionsDeps) {
+export function registerSessionRoutes(app: FastifyInstance, { db, config, registry, prompts, activeTurns, releaseEnvironment }: SessionsDeps) {
   const routes = app.withTypeProvider<ZodTypeProvider>();
   const userId = config.DEFAULT_USER_ID;
-  const contextWindow = config.LLM_CONTEXT_WINDOW;
 
   routes.post("/api/sessions", {
     schema: { body: z.object({
       title: title.default(""),
       workspacePath: z.string().trim().min(1).max(4096).refine((value) => !value.includes("\0")).optional(),
       permissionMode: permissionMode.default("normal"),
+      modelProfileId,
       source: source.default("web"),
     }) },
   }, async ({ body }, reply) => {
@@ -58,12 +62,15 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
     const scope = { id, userId, lineageRootId: id, workspacePath: path, createdAt };
     const prompt = await prompts.prepare(scope);
     await prompts.store(prompt);
-    const [session] = await db.insert(sessions).values({
-      ...scope, title: body.title, source: body.source, permissionMode: body.permissionMode,
-      systemPromptHash: prompt.hash, updatedAt: createdAt,
-    }).returning();
+    const session = db.transaction((tx) => {
+      registry.validateSelection(body.modelProfileId);
+      return tx.insert(sessions).values({
+        ...scope, title: body.title, source: body.source, permissionMode: body.permissionMode, modelProfileId: body.modelProfileId,
+        systemPromptHash: prompt.hash, updatedAt: createdAt,
+      }).returning().get();
+    }, { behavior: "immediate" });
     if (!session) throw new Error("会话创建未返回记录");
-    return reply.code(201).send(sessionDTO(session, contextWindow));
+    return reply.code(201).send(sessionDTO(session, registry.resolvePrimary(session.modelProfileId).profile));
   });
 
   routes.get("/api/sessions", {
@@ -77,14 +84,15 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
       query.source && eq(sessions.source, query.source),
       query.includeCron ? undefined : ne(sessions.source, "cron"),
     )).orderBy(desc(sessions.updatedAt), desc(sessions.id)).limit(query.limit);
-    return { sessions: rows.map((session) => sessionDTO(session, contextWindow)) };
+    const resolved = registry.resolvePrimaries(rows.map((session) => session.modelProfileId));
+    return { sessions: rows.map((session, index) => sessionDTO(session, resolved[index]!.profile)) };
   });
 
   routes.get("/api/sessions/:id", { schema: { params: sessionParams } }, async ({ params }) => {
     const session = await requireSession(db, params.id, userId);
     const frozen = await prompts.readFrozen(session.systemPromptHash);
     return {
-      ...sessionDTO(session, contextWindow),
+      ...sessionDTO(session, registry.resolvePrimary(session.modelProfileId).profile),
       systemPrompt: frozen?.prompt ?? null,
       snapshotMemory: frozen?.snapshotMemory ?? null,
     };
@@ -93,13 +101,16 @@ export function registerSessionRoutes(app: FastifyInstance, { db, config, prompt
   routes.patch("/api/sessions/:id", {
     schema: {
       params: sessionParams,
-      body: z.object({ title: title.optional(), permissionMode: permissionMode.optional() }),
+      body: z.object({ title: title.optional(), permissionMode: permissionMode.optional(), modelProfileId }),
     },
   }, async ({ params, body }) => {
-    const [session] = await db.update(sessions).set({ ...body, updatedAt: new Date() })
-      .where(and(eq(sessions.id, params.id), eq(sessions.userId, userId))).returning();
+    const session = db.transaction((tx) => {
+      registry.validateSelection(body.modelProfileId);
+      return tx.update(sessions).set({ ...body, updatedAt: new Date() })
+        .where(and(eq(sessions.id, params.id), eq(sessions.userId, userId))).returning().get();
+    }, { behavior: "immediate" });
     if (!session) throw new ApiError(404, "NOT_FOUND", "会话不存在");
-    return sessionDTO(session, contextWindow);
+    return sessionDTO(session, registry.resolvePrimary(session.modelProfileId).profile);
   });
 
   routes.delete("/api/sessions/:id", { schema: { params: sessionParams } }, async ({ params }) => {

@@ -18,6 +18,60 @@ export type ToolCall = { id: string; name: string; arguments: string };
 const timestamp = (name: string) => integer(name, { mode: "timestamp_ms" });
 const now = sql`(CAST(unixepoch('subsec') * 1000 AS INTEGER))`;
 
+export const modelProviders = sqliteTable("model_providers", {
+  // 标识
+  id: text("id").primaryKey(),
+  // 显示名称
+  name: text("name").notNull(),
+  // 请求使用的协议
+  protocol: text("protocol").$type<"openai">().notNull().default("openai"),
+  // 上游接口基础地址
+  baseUrl: text("base_url").notNull(),
+  // 上游请求密钥
+  apiKey: text("api_key").notNull().default(""),
+  // 是否启用
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  // 创建时间
+  createdAt: timestamp("created_at").notNull().default(now),
+  // 更新时间
+  updatedAt: timestamp("updated_at").notNull().default(now),
+});
+
+export const modelProfiles = sqliteTable("model_profiles", {
+  // 标识
+  id: text("id").primaryKey(),
+  // 显示名称
+  name: text("name").notNull(),
+  // 所属供应商标识
+  providerId: text("provider_id").notNull(),
+  // 上游模型标识
+  modelId: text("model_id").notNull(),
+  // 上下文 Token 上限
+  contextWindow: integer("context_window").notNull().default(131072),
+  // 单次输出 Token 上限
+  maxOutputTokens: integer("max_output_tokens").notNull().default(16384),
+  // 是否为默认主模型
+  isDefaultPrimary: integer("is_default_primary", { mode: "boolean" }).notNull().default(false),
+  // 是否为默认辅助模型
+  isDefaultAuxiliary: integer("is_default_auxiliary", { mode: "boolean" }).notNull().default(false),
+  // 是否为默认备用模型
+  isDefaultFallback: integer("is_default_fallback", { mode: "boolean" }).notNull().default(false),
+  // 是否为默认裁判模型
+  isDefaultJudge: integer("is_default_judge", { mode: "boolean" }).notNull().default(false),
+  // 是否启用
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  // 创建时间
+  createdAt: timestamp("created_at").notNull().default(now),
+  // 更新时间
+  updatedAt: timestamp("updated_at").notNull().default(now),
+}, (table) => [
+  index("model_profiles_provider_idx").on(table.providerId),
+  uniqueIndex("model_profiles_default_primary_uq").on(table.isDefaultPrimary).where(sql`${table.isDefaultPrimary} = 1`),
+  uniqueIndex("model_profiles_default_auxiliary_uq").on(table.isDefaultAuxiliary).where(sql`${table.isDefaultAuxiliary} = 1`),
+  uniqueIndex("model_profiles_default_fallback_uq").on(table.isDefaultFallback).where(sql`${table.isDefaultFallback} = 1`),
+  uniqueIndex("model_profiles_default_judge_uq").on(table.isDefaultJudge).where(sql`${table.isDefaultJudge} = 1`),
+]);
+
 export const systemPrompts = sqliteTable("system_prompts", {
   // 提示词正文的 SHA-256 摘要，也是去重键
   hash: text("hash").primaryKey(),
@@ -48,6 +102,8 @@ export const sessions = sqliteTable("sessions", {
   workspacePath: text("workspace_path").notNull(),
   // 本会话的工具审批模式
   permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("normal"),
+  // 会话指定的模型配置标识，空值跟随默认主模型
+  modelProfileId: text("model_profile_id"),
   // 冻结系统提示词的摘要
   systemPromptHash: text("system_prompt_hash"),
   // 完整上下文压缩次数

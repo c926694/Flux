@@ -56,6 +56,7 @@
   "title": "可选标题",
   "workspacePath": "可选本机任意可读目录路径（支持 ~ 展开），默认使用 DEFAULT_WORKSPACE_PATH",
   "permissionMode": "normal",
+  "modelProfileId": "可选模型配置标识，省略或为 null 时跟随当前默认主模型",
   "source": "web"
 }
 ```
@@ -70,12 +71,13 @@
 返回单个 `SessionDTO`（含当前冻结的 `systemPromptHash` 与完整 `systemPrompt` 预览及 `snapshotMemory`）。
 
 ### `PATCH /api/sessions/:id`
-更新会话标题或权限模式。
-- 请求体：`{ "title"?: string, "permissionMode"?: "ask" | "plan" | "normal" | "full_access" }`
+更新会话标题、权限模式或会话绑定的模型配置。
+- 请求体：`{ "title"?: string, "permissionMode"?: "ask" | "plan" | "normal" | "full_access", "modelProfileId"?: string | null }`
   - `ask`（询问模式）：仅允许只读与查询工具，不修改文件或执行改动操作。
   - `plan`（计划模式）：允许只读工具与计划待办输出，仅制定方案不修改文件。
   - `normal`（正常模式，默认）：只读工具自动执行，副作用工具挂起审批询问用户。
   - `full_access`（完全访问模式）：工作区内全部工具免审批直接执行。
+  - `modelProfileId`：传入已启用模型的 `id` 绑定该模型，传入 `null` 恢复跟随默认主模型；切换模型保持会话冻结的 `systemPromptHash` 不变。
 - 响应（200）：返回更新后的 `SessionDTO`。
 
 ### `DELETE /api/sessions/:id`
@@ -93,6 +95,10 @@ interface SessionDTO {
   title: string;
   workspacePath: string;
   permissionMode: "ask" | "plan" | "normal" | "full_access";
+  modelProfileId: string | null;
+  effectiveModelProfileId: string;
+  modelName: string;
+  modelId: string;
   systemPromptHash: string | null;
   compressionCount: number;
   compressionCooldownUntil: string | null;
@@ -486,3 +492,97 @@ interface ToolApprovalDTO {
 压缩保真度用例的 `metrics.triggered` 表示达到触发线，`metrics.applied` 表示实际采用检查点。Token 统计包含头尾保留消息和带边界标记的检查点。`metrics.tokenReductionRatio` 为 `(beforeTokens - afterTokens) / beforeTokens`，保留原文时为 `0`。采用检查点时，`headMessages`、`tailMessages` 与 `compactedMessages` 分别记录头部、尾部及摘要覆盖的消息数。
 
 启用模型裁判时，`configSnapshot` 保存请求的 `judgeModel` 与 `judgePrompt`，逐用例的 `metrics.judgeModel` 保存裁判服务响应中的模型版本。
+
+---
+
+## 10. 多模型供应商与模型配置管理
+
+### `ModelProviderDTO` 与 `ModelProfileDTO`
+```ts
+type ModelProtocol = "openai";
+
+interface ModelProfileDTO {
+  id: string;
+  providerId: string;
+  name: string;
+  modelId: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  isDefaultPrimary: boolean;
+  isDefaultAuxiliary: boolean;
+  isDefaultFallback: boolean;
+  isDefaultJudge: boolean;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ModelProviderDTO {
+  id: string;
+  name: string;
+  protocol: ModelProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+  models: ModelProfileDTO[];
+}
+```
+
+### `GET /api/models/providers`
+列出所有已配置的模型供应商及其下属模型（密钥仅返回脱敏掩码 `apiKeyMasked` 与 `hasApiKey`），以及各默认角色当前绑定的配置标识。
+- 响应（200）：
+```json
+{
+  "providers": [],
+  "defaults": {
+    "primaryProfileId": "mdl_primary",
+    "auxiliaryProfileId": "mdl_primary",
+    "fallbackProfileId": null,
+    "judgeProfileId": "mdl_primary"
+  }
+}
+```
+
+### `POST /api/models/providers`
+新建模型供应商。
+- 请求体：`{ "name": string, "protocol"?: "openai", "baseUrl": string, "apiKey"?: string, "enabled"?: boolean }`
+- 响应（201）：返回 `ModelProviderDTO`。
+
+### `PATCH /api/models/providers/:id`
+更新供应商信息。省略 `apiKey` 或传入空字符串时保留原密钥；传入 `clearApiKey: true` 可显式清空密钥。停用当前唯一默认主模型所属供应商返回 `409 CONFLICT`。
+- 请求体：`{ "name"?: string, "protocol"?: "openai", "baseUrl"?: string, "apiKey"?: string, "clearApiKey"?: boolean, "enabled"?: boolean }`
+- 响应（200）：返回更新后的 `ModelProviderDTO`。
+
+### `DELETE /api/models/providers/:id`
+删除供应商及其下属模型（若包含当前唯一默认主模型返回 `409 CONFLICT`；删除后引用其下属模型的历史会话 `modelProfileId` 自动置为 `null`）。
+- 响应（200）：`{ "deleted": true, "id": string }`
+
+### `POST /api/models/providers/:id/discover`
+调用上游 OpenAI 兼容 `GET {baseUrl}/models` 接口拉取可用模型列表。
+- 响应（200）：`{ "providerId": string, "models": Array<{ "id": string, "ownedBy"?: string }> }`
+
+### `POST /api/models/profiles`
+在指定供应商下新增模型配置。
+- 请求体：`{ "providerId": string, "name": string, "modelId": string, "contextWindow"?: number, "maxOutputTokens"?: number, "enabled"?: boolean, "isDefaultPrimary"?: boolean, "isDefaultAuxiliary"?: boolean, "isDefaultFallback"?: boolean, "isDefaultJudge"?: boolean }`
+- 响应（201）：返回 `ModelProfileDTO`。
+
+### `PATCH /api/models/profiles/:id`
+修改模型参数、启停状态或默认角色（设为默认角色时原子取消其他模型的同角色标记；禁止停用当前唯一默认主模型）。
+- 请求体：`{ "name"?: string, "modelId"?: string, "contextWindow"?: number, "maxOutputTokens"?: number, "enabled"?: boolean, "isDefaultPrimary"?: boolean, "isDefaultAuxiliary"?: boolean, "isDefaultFallback"?: boolean, "isDefaultJudge"?: boolean }`
+- 响应（200）：返回更新后的 `ModelProfileDTO`。
+
+### `DELETE /api/models/profiles/:id`
+删除模型配置（若为当前唯一默认主模型返回 `409 CONFLICT`；删除后引用该模型的历史会话 `modelProfileId` 置为 `null`）。
+- 响应（200）：`{ "deleted": true, "id": string }`
+
+### `POST /api/models/profiles/:id/test`
+向已保存模型发起最小化连通性校验请求。
+- 响应（200）：`{ "ok": boolean, "latencyMs": number, "resolvedModel": string | null, "error": string | null }`
+
+### `POST /api/models/test`
+在保存前测试草稿连接参数（若提供 `providerId` 且未填 `apiKey`，自动复用该供应商已保存密钥）。
+- 请求体：`{ "protocol"?: "openai", "baseUrl": string, "apiKey"?: string, "providerId"?: string, "modelId": string }`
+- 响应（200）：`{ "ok": boolean, "latencyMs": number, "resolvedModel": string | null, "error": string | null }`

@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { LRUCache } from "lru-cache";
 import OpenAI from "openai";
 import type {
   ChatCompletionChunk,
@@ -6,14 +7,18 @@ import type {
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
-import type { Config } from "../config.js";
+import { ApiError } from "../errors.js";
+import type { ModelRegistry, ModelProvider, ResolvedModel } from "./model-registry.js";
 import type { ToolCall } from "../db/schema.js";
 
 export type ModelUsage = { inputTokens: number; outputTokens: number; cachedTokens: number };
 export type ModelResult = { text: string; toolCalls: ToolCall[]; usage: ModelUsage | null; finishReason: string | null };
 type ToolDelta = NonNullable<ChatCompletionChunk.Choice.Delta["tool_calls"]>[number];
-type ModelRoute = { client: OpenAI; model: string; deepSeek: boolean };
+type ModelRoute = { client: OpenAI; model: string; deepSeek: boolean; maxOutputTokens: number };
+type Connection = Pick<ModelProvider, "protocol" | "baseUrl" | "apiKey">;
 type StreamInput = {
+  modelProfileId?: string | null;
+  primary?: ResolvedModel;
   messages: ChatCompletionMessageParam[];
   tools: ChatCompletionTool[];
   signal: AbortSignal;
@@ -55,12 +60,9 @@ export function readModelUsage(usage: ChatCompletionChunk["usage"]): ModelUsage 
   };
 }
 
-function createRoute(baseURL: string, apiKey: string, model: string): ModelRoute {
-  return {
-    client: new OpenAI({ baseURL, apiKey, maxRetries: 0, timeout: 120_000 }),
-    model,
-    deepSeek: new URL(baseURL).hostname === "api.deepseek.com",
-  };
+function createClient({ baseUrl, apiKey }: Connection) {
+  return new OpenAI({ baseURL: baseUrl, apiKey: apiKey || "unused", maxRetries: 0, timeout: 120_000,
+    ...(apiKey ? {} : { defaultHeaders: { Authorization: null } }) });
 }
 
 function retryable(error: unknown) {
@@ -76,37 +78,19 @@ function retryDelay(error: unknown, attempt: number) {
 }
 
 export class ModelClient {
-  readonly #primary: ModelRoute;
-  readonly #auxiliary: ModelRoute;
-  readonly #fallback?: ModelRoute;
-  readonly #judge: ModelRoute;
-  readonly #maxOutputTokens: number;
+  readonly #clients = new LRUCache<string, { baseUrl: string; apiKey: string; updatedAt: number; client: OpenAI }>({ max: 128 });
 
-  constructor(config: Config) {
-    this.#maxOutputTokens = config.LLM_MAX_OUTPUT_TOKENS;
-    this.#primary = createRoute(config.LLM_BASE_URL, config.LLM_API_KEY, config.LLM_MODEL);
-    this.#auxiliary = createRoute(
-      config.AUX_LLM_BASE_URL ?? config.LLM_BASE_URL,
-      config.AUX_LLM_API_KEY ?? config.LLM_API_KEY,
-      config.AUX_LLM_MODEL ?? config.LLM_MODEL,
-    );
-    this.#judge = config.EVAL_JUDGE_MODEL ? createRoute(
-      config.EVAL_JUDGE_BASE_URL ?? config.LLM_BASE_URL,
-      config.EVAL_JUDGE_API_KEY ?? config.LLM_API_KEY,
-      config.EVAL_JUDGE_MODEL,
-    ) : this.#auxiliary;
-    if (config.FALLBACK_LLM_MODEL) {
-      this.#fallback = createRoute(
-        config.FALLBACK_LLM_BASE_URL ?? config.LLM_BASE_URL,
-        config.FALLBACK_LLM_API_KEY ?? config.LLM_API_KEY,
-        config.FALLBACK_LLM_MODEL,
-      );
-    }
-  }
+  constructor(private readonly registry: ModelRegistry) {}
+
+  resolvePrimary(profileId?: string | null) { return this.registry.resolvePrimary(profileId); }
+  get auxiliaryModel() { return this.registry.resolveRole("auxiliary").profile.modelId; }
 
   // 已发送正文的流无法重播。只在对用户尚不可见时重试或切换模型。
   async stream(input: StreamInput): Promise<ModelResult> {
-    const routes = this.#fallback ? [this.#primary, this.#fallback] : [this.#primary];
+    const primary = input.primary ?? this.resolvePrimary(input.modelProfileId);
+    const fallback = this.registry.resolveRole("fallback");
+    const routes = [this.route(primary)];
+    if (fallback && fallback.profile.id !== primary.profile.id) routes.push(this.route(fallback));
     let emitted = false;
     let lastError: unknown;
     for (const [routeIndex, route] of routes.entries()) {
@@ -140,22 +124,64 @@ export class ModelClient {
   }
 
   async auxiliaryResult(messages: ChatCompletionMessageParam[], signal: AbortSignal, maxTokens: number, fallback = false) {
-    const route = fallback ? this.#fallback : this.#auxiliary;
-    if (!route) throw new Error("没有配置备用模型");
-    return this.complete(route, messages, signal, maxTokens, fallback ? 1 : 3);
+    const resolved = fallback ? this.registry.resolveRole("fallback") : this.registry.resolveRole("auxiliary");
+    if (!resolved) throw new Error("没有配置备用模型");
+    return this.complete(this.route(resolved), messages, signal, maxTokens, fallback ? 1 : 3);
   }
 
-  get hasFallback() { return this.#fallback !== undefined; }
+  get hasFallback() { return this.registry.resolveRole("fallback") !== null; }
 
-  get judgeModel() { return this.#judge.model; }
+  get judgeModel() { return this.registry.resolveRole("judge").profile.modelId; }
 
   async judge(messages: ChatCompletionMessageParam[], signal: AbortSignal) {
-    const result = await this.complete(this.#judge, messages, signal, 16, 3);
+    const result = await this.complete(this.route(this.registry.resolveRole("judge")), messages, signal, 16, 3);
     const verdict = result.text.trim().toUpperCase();
     if (result.finishReason !== "stop" || result.refusal || (verdict !== "YES" && verdict !== "NO")) {
       throw new Error("裁判模型未返回有效判定");
     }
     return { passed: verdict === "YES", model: result.model };
+  }
+
+  async testModel(input: Connection & { modelId: string }, signal: AbortSignal) {
+    const started = performance.now();
+    try {
+      const result = await this.complete({
+        client: createClient(input), model: input.modelId, maxOutputTokens: 16,
+        deepSeek: new URL(input.baseUrl).hostname === "api.deepseek.com",
+      }, [{ role: "user", content: "Reply OK." }], signal, 16, 1);
+      return { ok: true, latencyMs: Math.round(performance.now() - started), resolvedModel: result.model, error: null };
+    } catch (error) {
+      signal.throwIfAborted();
+      return { ok: false, latencyMs: Math.round(performance.now() - started), resolvedModel: null,
+        error: error instanceof OpenAI.APIError && error.status ? `模型服务返回 HTTP ${error.status}` : "无法连接模型服务" };
+    }
+  }
+
+  async discoverModels(connection: Connection, signal: AbortSignal) {
+    const models = [];
+    try {
+      for await (const entry of createClient(connection).models.list({ signal })) {
+        models.push({ id: entry.id, ownedBy: entry.owned_by });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof OpenAI.APIError) throw new ApiError(502, "MODEL_DISCOVERY_FAILED", "无法读取供应商的模型列表");
+      throw error;
+    }
+    return models.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  // 供应商配置更新后重新建立客户端，同一供应商下的模型共用连接。
+  private route({ provider, profile }: ResolvedModel): ModelRoute {
+    const { baseUrl, apiKey } = provider;
+    const updatedAt = provider.updatedAt.getTime();
+    let cached = this.#clients.get(provider.id);
+    if (!cached || cached.baseUrl !== baseUrl || cached.apiKey !== apiKey || cached.updatedAt !== updatedAt) {
+      cached = { baseUrl, apiKey, updatedAt, client: createClient(provider) };
+      this.#clients.set(provider.id, cached);
+    }
+    return { client: cached.client, model: profile.modelId, maxOutputTokens: profile.maxOutputTokens,
+      deepSeek: new URL(baseUrl).hostname === "api.deepseek.com" };
   }
 
   // 非流式模型共用重试逻辑，同时保留服务端报告的模型版本。
@@ -193,7 +219,7 @@ export class ModelClient {
       model: route.model,
       messages: input.messages,
       stream: true,
-      max_tokens: this.#maxOutputTokens,
+      max_tokens: route.maxOutputTokens,
       stream_options: { include_usage: true },
       ...(input.tools.length ? { tools: input.tools } : {}),
       ...this.optionsFor(route),

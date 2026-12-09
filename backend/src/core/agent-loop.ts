@@ -67,7 +67,6 @@ type Dependencies = {
   prompts: SystemPromptBuilder;
   titles: TitleGenerator;
   logger: FastifyBaseLogger;
-  contextWindow: number;
   compressionRatio?: number;
   contextCompressor?: ContextCompressor;
   memoryManager?: MemoryManager;
@@ -174,7 +173,9 @@ export class ConversationLoop {
     initialHistory: ChatCompletionMessageParam[]): Promise<ExitReason> {
     let history = initialHistory;
     const tools = this.deps.toolRegistry?.definitions(context) ?? [];
-    const tokenBudget = new TokenBudget(this.deps.contextWindow, this.deps.compressionRatio);
+    const primary = this.deps.model.resolvePrimary(context.session.modelProfileId);
+    const contextWindow = primary.profile.contextWindow;
+    const tokenBudget = new TokenBudget(contextWindow, this.deps.compressionRatio);
     const recoveryHistory: ChatCompletionMessageParam[] = [];
     let recoveries = 0;
     let continuingText = false;
@@ -214,7 +215,7 @@ export class ConversationLoop {
       let requestSeq: number | undefined;
       try {
         modelResult = await this.deps.model.stream({
-        messages: request, tools: activeTools, signal: context.signal,
+        messages: request, tools: activeTools, signal: context.signal, modelProfileId: context.session.modelProfileId, primary,
         onAttempt: ({ model, attempt, fallback }) => {
           if (!grace) budget.consume();
           state.graceCallUsed ||= grace;
@@ -250,7 +251,7 @@ export class ConversationLoop {
         const hasTools = modelResult.toolCalls.length > 0;
         if (hasTools) state.pendingText = state.pendingText.slice(0, pendingAtStart);
         if (!grace && recoveries < 2 && (hasTools || modelResult.text.trim())) {
-          await this.saveModelStep(context, trace, iteration, request, [], modelResult);
+          await this.saveModelStep(context, trace, iteration, request, [], modelResult, contextWindow);
           recoveries += 1;
           if (hasTools) {
             recoveryHistory.push({ role: "user", content: toolRecoveryInstruction });
@@ -266,11 +267,11 @@ export class ConversationLoop {
       const combinedResult = { ...modelResult, text: state.pendingText };
       const modelError = invalidModelResult(combinedResult, grace || continuingText);
       if (modelError) {
-        await this.saveModelStep(context, trace, iteration, request, [], modelResult);
+        await this.saveModelStep(context, trace, iteration, request, [], modelResult, contextWindow);
         throw modelError;
       }
       const rows = await this.acceptModelResult(context, state, trace, iteration, combinedResult);
-      await this.saveModelStep(context, trace, iteration, request, rows, modelResult);
+      await this.saveModelStep(context, trace, iteration, request, rows, modelResult, contextWindow);
       state.pendingText = "";
       const final = rows[0];
       if (modelResult.toolCalls.length === 0) {
@@ -343,12 +344,12 @@ export class ConversationLoop {
 
   // 记录本次实际用量，并在提交会话累计值后推送前端。
   private async saveModelStep(context: TurnContext, trace: TraceRecorder, iteration: number,
-    request: ChatCompletionMessageParam[], rows: MessageWrite[], result: ModelResult) {
+    request: ChatCompletionMessageParam[], rows: MessageWrite[], result: ModelResult, contextWindow: number) {
     const usage = result.usage ?? { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     const estimatedContextTokens = result.usage ? usage.inputTokens + usage.outputTokens : estimateTokens(request) + estimateTokens(result.text);
     const totals = await persistTurnStep(this.deps.db, context.session.id, rows, { ...usage, estimatedContextTokens });
     const event = {
-      turnId: context.turnId, iteration, ...usage, ...totals, estimatedContextTokens, contextWindow: this.deps.contextWindow,
+      turnId: context.turnId, iteration, ...usage, ...totals, estimatedContextTokens, contextWindow,
     };
     trace.record("model_response", { iteration, ...usage, finishReason: result.finishReason, toolCallCount: result.toolCalls.length });
     await trace.flush();

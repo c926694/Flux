@@ -11,6 +11,7 @@ import { alignCutBoundary, compressionRange, ConversationCompressor, validateSum
 import { SystemPromptBuilder } from "../src/context/prompt-builder.js";
 import { TokenBudget } from "../src/context/token-budget.js";
 import { ModelClient } from "../src/core/model-client.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { ActiveTurns } from "../src/core/active-turns.js";
 import { ConversationLoop, toModelMessage } from "../src/core/agent-loop.js";
 import { InternalTurns } from "../src/core/internal-turn.js";
@@ -19,6 +20,7 @@ import { TraceRecorder } from "../src/core/trace-recorder.js";
 import { readTurnHistory } from "../src/core/turn-store.js";
 import type { ToolContext, TurnContext } from "../src/core/agent-loop.js";
 import { createDatabase } from "../src/db/client.js";
+import { migrate } from "../src/db/migrate.js";
 import { cronJobs, cronRuns, evalRuns, externalMemories, memoryEntries, messages, prunedToolArchives, sessions, todos, toolApprovals } from "../src/db/schema.js";
 import { CronScheduler, nextScheduled } from "../src/cron/scheduler.js";
 import { scanCronPrompt } from "../src/cron/prompt-scan.js";
@@ -155,7 +157,7 @@ test("归档历史工具，保留当前轮；冷却期间保留活动消息", as
   const events: string[] = [];
   const context: TurnContext = { session: { ...row, compressionCooldownUntil: new Date(Date.now() + 60_000) },
     userText: "当前问题", turnId: turn, signal: new AbortController().signal, emit: (name) => { events.push(name); } };
-  const compressor = new ConversationCompressor(db, new ModelClient(config), new SystemPromptBuilder(db, config.SKILLS_DIR), 10);
+  const compressor = new ConversationCompressor(db, new ModelClient(new ModelRegistry(db)), new SystemPromptBuilder(db, config.SKILLS_DIR), 10);
   const result = await compressor.prepare(context, [
     { role: "tool", tool_call_id: "old", content }, { role: "user", content: "当前问题" },
     { role: "tool", tool_call_id: "new", content },
@@ -185,7 +187,7 @@ test("SQLite 拒绝归档写入时保留历史工具原文", async () => {
   try {
     const context: TurnContext = { session: row, turnId, userText: "当前问题",
       signal: AbortSignal.timeout(5000), emit: (event) => { throw new Error("发现意外事件 " + event); } };
-    const compressor = new ConversationCompressor(readonly.db, new ModelClient(config),
+    const compressor = new ConversationCompressor(readonly.db, new ModelClient(new ModelRegistry(readonly.db)),
       new SystemPromptBuilder(readonly.db, config.SKILLS_DIR), 10);
     const original = (await readTurnHistory(db, row.id)).history.map(toModelMessage);
     expect(await compressor.prepare(context, original, { prompt: "", tools: [], force: true, budget: new TokenBudget(4096) }))
@@ -231,12 +233,16 @@ test.each([false, true])("摘要路由超时后保存本地检查点，是否配
     socket.resume();
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const models = createDatabase(join(directory, randomUUID() + ".db"));
   try {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("摘要连接测试未取得端口");
     const baseURL = `http://127.0.0.1:${address.port}/v1`;
-    const model = new ModelClient({ ...config, AUX_LLM_BASE_URL: baseURL, AUX_LLM_API_KEY: "local",
+    migrate(models.client);
+    const registry = new ModelRegistry(models.db);
+    registry.bootstrapFromEnv({ ...config, AUX_LLM_BASE_URL: baseURL, AUX_LLM_API_KEY: "local",
       FALLBACK_LLM_MODEL: fallback ? "backup" : undefined, FALLBACK_LLM_BASE_URL: baseURL, FALLBACK_LLM_API_KEY: "local" });
+    const model = new ModelClient(registry);
     const row = await session();
     const oldTurn = "turn_" + randomUUID();
     const turnId = "turn_" + randomUUID();
@@ -282,6 +288,7 @@ test.each([false, true])("摘要路由超时后保存本地检查点，是否配
     const [updated] = await db.select().from(sessions).where(eq(sessions.id, row.id));
     expect(updated).toMatchObject({ compressionCount: 2, compressionCooldownUntil: null, systemPromptHash: null });
   } finally {
+    models.client.close();
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -512,7 +519,7 @@ test("技能 HTTP 写入、索引与读取", async () => {
 
 test("四种会话模式和定时权限控制工具公开与实际执行", async () => {
   const row = await session("cron");
-  const model = new ModelClient(config);
+  const model = new ModelClient(new ModelRegistry(db));
   const approvals = new ApprovalGate(db);
   const environments = new EnvironmentManager(config);
   const skills = new SkillRegistry(join(directory, "skills"));
@@ -521,7 +528,7 @@ test("四种会话模式和定时权限控制工具公开与实际执行", async
     memory: new MemoryStore(db), searchProvider: { name: "deepseek", apiKey: config.LLM_API_KEY } });
   const prompts = new SystemPromptBuilder(db, config.SKILLS_DIR);
   const loop = new ConversationLoop({ db, model, prompts, titles: new TitleGenerator(db, model),
-    logger: app.log, contextWindow: config.LLM_CONTEXT_WINDOW, toolRegistry: registry });
+    logger: app.log, toolRegistry: registry });
   const turns = new InternalTurns(db, prompts, loop, new ActiveTurns(), workspace, config.DEFAULT_USER_ID);
   registerCronTool(registry, new CronScheduler(db, turns, config.DEFAULT_USER_ID, workspace, app.log, skills,
     (id) => environments.release(id)));
@@ -654,12 +661,12 @@ test("扫描将遗留运行标记超时，多个调度器只领取一次到期�
   db.update(cronJobs).set({ nextRunAt: new Date(now.getTime() - 1000), runCount: 1 }).where(eq(cronJobs.id, id)).run();
   db.insert(cronRuns).values({ id: stale, jobId: id, sessionId, startedAt: new Date(now.getTime() - 200_000) }).run();
   const linked = createDatabase(config.SQLITE_DB_PATH);
-  const model = new ModelClient(config);
+  const model = new ModelClient(new ModelRegistry(db));
   const skillsDir = join(directory, "skills");
   const startScheduler = (database: typeof db) => {
     const prompts = new SystemPromptBuilder(database, skillsDir);
     const loop = new ConversationLoop({ db: database, model, prompts, titles: new TitleGenerator(database, model),
-      logger: app.log, contextWindow: config.LLM_CONTEXT_WINDOW });
+      logger: app.log });
     const turns = new InternalTurns(database, prompts, loop, new ActiveTurns(), workspace, config.DEFAULT_USER_ID);
     const environments = new EnvironmentManager(config);
     return new CronScheduler(database, turns, config.DEFAULT_USER_ID, workspace, app.log, new SkillRegistry(skillsDir),

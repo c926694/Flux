@@ -28,6 +28,7 @@ import {
 import { InspectorPanel } from "../components/InspectorPanel";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { getSessionModeMeta, SessionModeMenu } from "../components/SessionModeSelector";
+import { SessionModelSelector } from "../components/SessionModelSelector";
 import { ToolCallCard, type ToolCallDisplay } from "../components/ToolCallCard";
 
 interface LiveTurnState {
@@ -129,6 +130,15 @@ export function ChatWorkspace() {
   const togglePermissionMutation = useMutation({
     mutationFn: ({ id, permissionMode }: { id: string; permissionMode: PermissionMode }) =>
       api.updateSession(id, { permissionMode }),
+    onSuccess: (updated) => {
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] });
+    },
+  });
+
+  const switchModelMutation = useMutation({
+    mutationFn: ({ id, modelProfileId }: { id: string; modelProfileId: string | null }) =>
+      api.updateSession(id, { modelProfileId }),
     onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] });
@@ -817,7 +827,7 @@ export function ChatWorkspace() {
                 className="mt-2 flex items-center justify-between gap-2 border-t pt-2"
                 style={{ borderColor: "var(--border-subtle)" }}
               >
-                <div className="flex items-center gap-2.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
                   {activeSession && (
                     <SessionModeMenu
                       value={activeSession.permissionMode}
@@ -829,6 +839,22 @@ export function ChatWorkspace() {
                         togglePermissionMutation.mutate({
                           id: activeSession.id,
                           permissionMode,
+                        })
+                      }
+                    />
+                  )}
+                  {activeSession && (
+                    <SessionModelSelector
+                      value={activeSession.modelProfileId}
+                      effectiveLabel={activeSession.modelName || activeSession.modelId}
+                      disabled={isStreaming || switchModelMutation.isPending}
+                      align="left"
+                      direction="up"
+                      compact
+                      onChange={(modelProfileId) =>
+                        switchModelMutation.mutate({
+                          id: activeSession.id,
+                          modelProfileId,
                         })
                       }
                     />

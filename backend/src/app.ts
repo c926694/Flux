@@ -10,6 +10,7 @@ import { ActiveTurns } from "./core/active-turns.js";
 import { ConversationLoop, type ContextCompressor, type MemoryManager, type ToolRegistry } from "./core/agent-loop.js";
 import { InternalTurns } from "./core/internal-turn.js";
 import { ModelClient } from "./core/model-client.js";
+import { ModelRegistry } from "./core/model-registry.js";
 import { TitleGenerator } from "./core/title-generator.js";
 import { CronScheduler } from "./cron/scheduler.js";
 import { createDatabase } from "./db/client.js";
@@ -24,6 +25,7 @@ import { registerCronRoutes } from "./routes/cron.js";
 import { registerEvalRoutes } from "./routes/eval.js";
 import { registerFilesystemRoutes } from "./routes/filesystem.js";
 import { registerMemoryRoutes } from "./routes/memory.js";
+import { registerModelRoutes } from "./routes/models.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 import { registerTraceRoutes } from "./routes/traces.js";
@@ -44,7 +46,8 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
   const logger: FastifyBaseLogger = pino({ level: process.env.NODE_ENV === "test" ? "silent" : "info" });
   const app = Fastify({ loggerInstance: logger, return503OnClosing: true, forceCloseConnections: "idle", bodyLimit: 4_194_304 });
   const { client, db } = createDatabase(config.SQLITE_DB_PATH);
-  const model = new ModelClient(config);
+  const registry = new ModelRegistry(db);
+  const model = new ModelClient(registry);
   const prompts = new SystemPromptBuilder(db, config.SKILLS_DIR);
   const titles = new TitleGenerator(db, model);
   const activeTurns = new ActiveTurns();
@@ -59,14 +62,13 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
       ? { name: "deepseek" as const, apiKey: config.LLM_API_KEY }
       : undefined;
   const toolRegistry = createToolRegistry({ db, memory, semantic, approvals, environments, skills, searchProvider });
-  const loop = new ConversationLoop({ db, model, prompts, titles, logger, contextWindow: config.LLM_CONTEXT_WINDOW,
+  const loop = new ConversationLoop({ db, model, prompts, titles, logger,
     compressionRatio: config.CONTEXT_COMPRESSION_RATIO, contextCompressor: new ConversationCompressor(db, model, prompts),
     memoryManager: semantic, toolRegistry, ...extensions });
   const internal = new InternalTurns(db, prompts, loop, activeTurns, config.DEFAULT_WORKSPACE_PATH, config.DEFAULT_USER_ID);
   const scheduler = new CronScheduler(db, internal, config.DEFAULT_USER_ID, config.DEFAULT_WORKSPACE_PATH, logger, skills,
     (id) => environments.release(id));
-  const evaluator = new EvalRunner(db, model, internal, config.DEFAULT_USER_ID, config.LLM_MODEL,
-    config.AUX_LLM_MODEL ?? config.LLM_MODEL);
+  const evaluator = new EvalRunner(db, model, internal, config.DEFAULT_USER_ID);
   registerCronTool(toolRegistry, scheduler);
 
   app.setValidatorCompiler(validatorCompiler);
@@ -93,6 +95,7 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
   app.addHook("onReady", async () => {
     await mkdir(config.DEFAULT_WORKSPACE_PATH, { recursive: true });
     migrate(client);
+    registry.bootstrapFromEnv(config);
     await approvals.recoverPending(config.DEFAULT_USER_ID);
     await environments.cleanupOrphans();
     scheduler.start();
@@ -108,22 +111,22 @@ export function createApp(config: Config = loadConfig(), extensions: RuntimeExte
 
   app.get("/api/health", async (request, reply) => {
     const state = {
-      model: config.LLM_MODEL,
-      auxModel: config.AUX_LLM_MODEL ?? config.LLM_MODEL,
-      contextWindow: config.LLM_CONTEXT_WINDOW,
       executionEnv: config.EXECUTION_ENV,
       memoryCircuitBreaker: semantic.status(),
     };
     try {
-      client.prepare("SELECT 1").get();
-      return { status: "ok", database: "connected", ...state };
+      const { profile } = registry.resolvePrimary();
+      return { status: "ok", database: "connected", model: profile.modelId, auxModel: model.auxiliaryModel,
+        contextWindow: profile.contextWindow, ...state };
     } catch (error) {
       request.log.error({ err: error }, "数据库健康检查失败");
-      return reply.code(503).send({ status: "error", database: "disconnected", ...state });
+      return reply.code(503).send({ status: "error", database: "disconnected", model: config.LLM_MODEL,
+        auxModel: config.AUX_LLM_MODEL ?? config.LLM_MODEL, contextWindow: config.LLM_CONTEXT_WINDOW, ...state });
     }
   });
 
-  registerSessionRoutes(app, { db, config, prompts, activeTurns, releaseEnvironment: (id) => environments.release(id) });
+  registerSessionRoutes(app, { db, config, registry, prompts, activeTurns, releaseEnvironment: (id) => environments.release(id) });
+  registerModelRoutes(app, registry, model);
   registerTurnRoutes(app, db, config.DEFAULT_USER_ID, loop, activeTurns);
   registerFilesystemRoutes(app);
   registerTraceRoutes(app, db, config.DEFAULT_USER_ID);
